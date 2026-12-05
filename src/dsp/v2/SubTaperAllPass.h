@@ -1,31 +1,28 @@
 #pragma once
 
 #include "ZeroLatencyPartitionedConvolver.h"
-#include <memory>
 
 namespace kicklock::v2
 {
 class SubTaperAllPassFIR
 {
 public:
-    void prepare(double sampleRate, int channels, double radians = 0, double f1 = 120, double f2 = 300);
+    void prepare(double sampleRate, int channels, double radians = 0, double f1 = 120, double f2 = 300,
+                 int maximumLatency = 0);
     void reset() noexcept;
-    // Synchronous kernel synthesis. Serialize with process(); intended for
-    // control-rate use and requires a caller-managed processing budget.
-    void setPhase(double radians, double f1 = 120, double f2 = 300) noexcept;
+    // Non-RT configuration. Rebuilds the basis and clears convolution history.
+    void setTaperRange(double f1, double f2);
+    // RT-safe, serialized with process().
+    void setPhase(double radians) noexcept;
     void process(const float* const* input, float* const* output, int frames) noexcept;
     int getLatencySamples() const noexcept { return latency; }
 
 private:
-    using Complex = std::complex<float>;
-    void synthesize(std::vector<float>& output, double radians, double f1, double f2) noexcept;
-
+    using Weights = ZeroLatencyPartitionedConvolver::BasisWeights;
+    static Weights weightsFor(double radians) noexcept;
     ZeroLatencyPartitionedConvolver convolution;
-    std::unique_ptr<juce::dsp::FFT> synthesisFft;
-    std::vector<Complex> frequency;
-    std::vector<Complex> time;
-    std::array<std::vector<float>, 2> kernels;
-    std::vector<float> window;
+    std::array<Weights, 2> weights {};
+    double target = 0;
     double rate = 48000;
     int channels = 0;
     int latency = 0;
@@ -37,7 +34,8 @@ private:
 class LiveSubTaperAllPass
 {
 public:
-    void prepare(double sampleRate, int channels, double radians = 0, double referenceHz = 60) noexcept;
+    void prepare(double sampleRate, int channels, double radians = 0, double referenceHz = 60,
+                 double fadeMs = 12) noexcept;
     void reset() noexcept;
     void setPhase(double radians, double referenceHz = 60) noexcept;
     void process(const double* const* input, double* const* output, int frames) noexcept;

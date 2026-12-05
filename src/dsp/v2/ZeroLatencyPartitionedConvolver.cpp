@@ -31,6 +31,7 @@ void ZeroLatencyPartitionedConvolver::reset() noexcept
     {
         std::fill(channel.history.begin(), channel.history.end(), Spectrum {});
         channel.tail = {};
+        channel.dirty = {};
         channel.previous = {};
         channel.current = {};
         channel.direct = {};
@@ -45,6 +46,34 @@ void ZeroLatencyPartitionedConvolver::replaceKernel(int slot, std::span<const fl
     loadKernel(slot, impulse, false);
     for (int channel = 0; channel < channelCount; ++channel)
         renderTail(channels[channel], slot);
+}
+
+void ZeroLatencyPartitionedConvolver::prepareBasis(int index, std::span<const float> impulse)
+{
+    // Slot zero is temporary storage during non-RT basis preparation.
+    loadKernel(0, impulse, true);
+    basisTaps[index] = directTaps[0];
+    basisPartitions[index] = partitions[0];
+}
+
+void ZeroLatencyPartitionedConvolver::setBasisWeights(int slot, const BasisWeights& weights) noexcept
+{
+    auto& taps = directTaps[slot];
+    auto& spectra = partitions[slot];
+    taps.fill(0);
+    std::fill(spectra.begin(), spectra.end(), Spectrum {});
+    for (int basis = 0; basis < basisSize; ++basis)
+    {
+        const float weight = weights[basis];
+        for (int tap = 0; tap < partitionSize; ++tap)
+            taps[tap] += weight * basisTaps[basis][tap];
+        for (std::size_t partition = 0; partition < spectra.size(); ++partition)
+            for (int bin = 0; bin <= partitionSize; ++bin)
+                spectra[partition][bin] += weight * basisPartitions[basis][partition][bin];
+    }
+    // Recompute the already buffered overlap on the next process call.
+    for (int channel = 0; channel < channelCount; ++channel)
+        channels[channel].dirty[slot] = true;
 }
 
 void ZeroLatencyPartitionedConvolver::loadKernel(int slot, std::span<const float> impulse, bool preparing) noexcept
@@ -96,6 +125,7 @@ void ZeroLatencyPartitionedConvolver::transform(Spectrum& data, bool inverse) co
 
 void ZeroLatencyPartitionedConvolver::renderTail(Channel& channel, int slot) noexcept
 {
+    channel.dirty[slot] = false;
     const int tails = partitionCount - 1;
     if (tails == 0)
         return;
@@ -136,6 +166,9 @@ void ZeroLatencyPartitionedConvolver::finishBlock(Channel& channel) noexcept
 float ZeroLatencyPartitionedConvolver::processSample(int index, float input, float* second) noexcept
 {
     auto& channel = channels[index];
+    for (int slot = 0; slot < slotCount; ++slot)
+        if (channel.dirty[slot])
+            renderTail(channel, slot);
     const int write = channel.write;
     channel.current[write] = input;
     channel.direct[write] = input;

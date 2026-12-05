@@ -5,6 +5,9 @@ add_executable(KickLockV2DspTests
     ../../src/dsp/v2/EllipticHilbertIIR.cpp
     ../../src/dsp/v2/SubTaperAllPass.cpp
     ../../src/dsp/v2/DualBranchCrossfader.cpp
+    ../../src/dsp/v2/KickOnsetDetector.cpp
+    ../../src/dsp/v2/AnalyticPhaseEstimator.cpp
+    ../../src/dsp/v2/PhaseAlignmentEngine.cpp
 )
 target_include_directories(KickLockV2DspTests PRIVATE ../../src/dsp/v2)
 target_link_libraries(KickLockV2DspTests PRIVATE juce::juce_dsp)

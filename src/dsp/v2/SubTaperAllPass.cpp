@@ -3,40 +3,52 @@
 
 namespace kicklock::v2
 {
-void SubTaperAllPassFIR::prepare(double sampleRate, int count, double radians, double f1, double f2)
+namespace
+{
+// Integer-order Bessel power series, evaluated only for 0 <= x <= pi.
+double besselJ(int order, double x) noexcept
+{
+    double term = 1;
+    for (int k = 1; k <= order; ++k)
+        term *= x / (2 * k);
+    double sum = term;
+    for (int k = 1; k <= 20; ++k)
+    {
+        term *= -x * x / (4 * k * (order + k));
+        sum += term;
+    }
+    return sum;
+}
+}
+
+void SubTaperAllPassFIR::prepare(double sampleRate, int count, double radians, double f1, double f2, int maximumLatency)
 {
     rate = sampleRate;
     channels = std::clamp(count, 1, 2);
-    // The DC transition needs twice the Hilbert kernel length to meet the
-    // 180-degree magnitude tolerance at 20 Hz.
     latency = 2 * detail::hilbertLatency(rate);
+    if (maximumLatency > 0)
+        latency = std::min(latency, maximumLatency);
     length = detail::fadeLength(rate, 12);
-    int order = 0;
-    while ((1 << order) < 16 * latency)
-        ++order;
-    synthesisFft = std::make_unique<juce::dsp::FFT>(order);
-    frequency.resize(static_cast<std::size_t>(synthesisFft->getSize()));
-    time.resize(frequency.size());
-    window.resize(static_cast<std::size_t>(2 * latency + 1));
-    for (int k = -latency; k <= latency; ++k)
-        window[k + latency] = static_cast<float>(detail::kaiser(k, latency));
-    for (auto& kernel : kernels)
-        kernel.resize(window.size());
-    synthesize(kernels[0], radians, f1, f2);
-    kernels[1] = kernels[0];
-    convolution.prepare(channels, kernels[0], true);
-    active = 0;
-    position = length;
+    target = std::isfinite(radians) ? std::remainder(radians, 2 * detail::pi) : 0;
+    setTaperRange(f1, f2);
 }
 
-void SubTaperAllPassFIR::synthesize(std::vector<float>& output, double radians, double f1, double f2) noexcept
+void SubTaperAllPassFIR::setTaperRange(double f1, double f2)
 {
-    radians = std::isfinite(radians) ? std::remainder(radians, 2 * detail::pi) : 0;
     const double nyquist = rate / 2;
     f1 = std::clamp(std::isfinite(f1) ? f1 : 120.0, 0.0, nyquist);
     f2 = std::clamp(std::isfinite(f2) ? f2 : 300.0, f1, nyquist);
-    const int size = synthesisFft->getSize();
-    frequency[0] = frequency[size / 2] = 1;
+    int order = 0;
+    while ((1 << order) < 16 * latency)
+        ++order;
+    const juce::dsp::FFT fft(order);
+    const int size = fft.getSize();
+    using Complex = std::complex<float>;
+    std::vector<Complex> frequency(size), time(size);
+    std::vector<float> window(2 * latency + 1), kernel(window.size());
+    std::vector<double> arguments(size / 2);
+    for (int k = -latency; k <= latency; ++k)
+        window[k + latency] = static_cast<float>(detail::kaiser(k, latency));
     for (int bin = 1; bin < size / 2; ++bin)
     {
         const double hz = bin * rate / size;
@@ -45,12 +57,41 @@ void SubTaperAllPassFIR::synthesize(std::vector<float>& output, double radians, 
             weight = 1 - detail::raisedCosine((hz - f1) / (f2 - f1));
         if (hz < 15)
             weight *= detail::raisedCosine(hz / 15);
-        frequency[bin] = std::polar(1.0f, static_cast<float>(radians * weight));
-        frequency[size - bin] = std::conj(frequency[bin]);
+        arguments[bin] = detail::pi * weight;
     }
-    synthesisFft->perform(frequency.data(), time.data(), true);
-    for (int k = -latency; k <= latency; ++k)
-        output[k + latency] = window[k + latency] * time[(k + size) % size].real();
+
+    convolution.prepare(channels, kernel, true);
+    constexpr std::array<Complex, 4> powers {Complex{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
+    for (int basis = 0; basis < ZeroLatencyPartitionedConvolver::basisSize; ++basis)
+    {
+        frequency[0] = frequency[size / 2] = basis == 0 ? 1.0f : 0.0f;
+        for (int bin = 1; bin < size / 2; ++bin)
+        {
+            const auto argument = arguments[bin];
+            const double magnitude = argument == 0 ? (basis == 0 ? 1.0 : 0.0)
+                : (basis == 0 ? 1.0 : 2.0) * besselJ(basis, argument);
+            frequency[bin] = static_cast<float>(magnitude) * powers[basis % 4];
+            frequency[size - bin] = std::conj(frequency[bin]);
+        }
+        fft.perform(frequency.data(), time.data(), true);
+        for (int k = -latency; k <= latency; ++k)
+            kernel[k + latency] = window[k + latency] * time[(k + size) % size].real();
+        convolution.prepareBasis(basis, kernel);
+    }
+    weights[0] = weights[1] = weightsFor(target);
+    convolution.setBasisWeights(0, weights[0]);
+    convolution.setBasisWeights(1, weights[1]);
+    active = 0;
+    position = length;
+}
+
+SubTaperAllPassFIR::Weights SubTaperAllPassFIR::weightsFor(double radians) noexcept
+{
+    const auto u = static_cast<float>(radians / detail::pi);
+    Weights result {1, u};
+    for (std::size_t k = 2; k < result.size(); ++k)
+        result[k] = 2 * u * result[k - 1] - result[k - 2];
+    return result;
 }
 
 void SubTaperAllPassFIR::reset() noexcept
@@ -61,18 +102,22 @@ void SubTaperAllPassFIR::reset() noexcept
     convolution.reset();
 }
 
-void SubTaperAllPassFIR::setPhase(double radians, double f1, double f2) noexcept
+void SubTaperAllPassFIR::setPhase(double radians) noexcept
 {
+    radians = std::isfinite(radians) ? std::remainder(radians, 2 * detail::pi) : 0;
+    if (radians == target)
+        return;
+    target = radians;
     const int reserve = 1 - active;
     if (position < length)
     {
         const float alpha = static_cast<float>(detail::raisedCosine(static_cast<double>(position) / length));
-        for (std::size_t tap = 0; tap < kernels[active].size(); ++tap)
-            kernels[active][tap] = std::lerp(kernels[active][tap], kernels[reserve][tap], alpha);
-        convolution.replaceKernel(active, kernels[active]);
+        for (std::size_t k = 0; k < weights[active].size(); ++k)
+            weights[active][k] = std::lerp(weights[active][k], weights[reserve][k], alpha);
+        convolution.setBasisWeights(active, weights[active]);
     }
-    synthesize(kernels[reserve], radians, f1, f2);
-    convolution.replaceKernel(reserve, kernels[reserve]);
+    weights[reserve] = weightsFor(radians);
+    convolution.setBasisWeights(reserve, weights[reserve]);
     position = 0;
 }
 
@@ -93,11 +138,11 @@ void SubTaperAllPassFIR::process(const float* const* input, float* const* output
     }
 }
 
-void LiveSubTaperAllPass::prepare(double sampleRate, int count, double radians, double referenceHz) noexcept
+void LiveSubTaperAllPass::prepare(double sampleRate, int count, double radians, double referenceHz, double fadeMs) noexcept
 {
     rate = sampleRate;
     channels = std::clamp(count, 1, 2);
-    length = detail::fadeLength(rate, 12);
+    length = detail::fadeLength(rate, fadeMs);
     target = design(radians, referenceHz);
     reset();
 }

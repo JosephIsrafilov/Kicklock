@@ -105,7 +105,7 @@ void EllipticHilbertIIR::process(const double* const* input, double* const* inPh
                 b = channel.direct[section].process(b, direct[section], channel.parity);
             }
             inPhase[ch][i] = channel.previous;
-            quadrature[ch][i] = b;
+            quadrature[ch][i] = -b;
             channel.previous = a;
             channel.parity ^= 1;
         }

@@ -15,6 +15,10 @@ public:
     void reset() noexcept;
     // Call on the processing thread or when it is stopped. Capacity is fixed by prepare().
     void replaceKernel(int slot, std::span<const float> impulse) noexcept;
+    static constexpr int basisSize = 11;
+    void prepareBasis(int index, std::span<const float> impulse);
+    using BasisWeights = std::array<float, basisSize>;
+    void setBasisWeights(int slot, const BasisWeights& weights) noexcept;
     void process(const float* const* input, float* const* output, int frames) noexcept;
     float processSample(int channel, float input, float* secondOutput = nullptr) noexcept;
     int getLatencySamples() const noexcept { return 0; }
@@ -32,6 +36,7 @@ private:
         Block direct {};
         Block previous {};
         Block current {};
+        std::array<bool, 2> dirty {};
         int write = 0;
         int head = 0;
     };
@@ -44,6 +49,8 @@ private:
     std::array<Channel, 2> channels;
     std::array<Block, 2> directTaps {};
     std::array<std::vector<Spectrum>, 2> partitions;
+    std::array<Block, basisSize> basisTaps {};
+    std::array<std::vector<Spectrum>, basisSize> basisPartitions;
     Spectrum scratch {};
     Spectrum kernelInput {};
     std::array<Complex, fftSize / 2> roots {};

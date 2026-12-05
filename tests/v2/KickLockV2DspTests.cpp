@@ -2,6 +2,9 @@
 #include "EllipticHilbertIIR.h"
 #include "LinearPhaseHilbertFIR.h"
 #include "SubTaperAllPass.h"
+#include "PhaseAlignmentEngine.h"
+#include "DspMath.h"
+#include <chrono>
 
 #include <algorithm>
 #include <array>
@@ -301,13 +304,13 @@ void testIir()
         const auto measure = [&](std::complex<double> a, std::complex<double> b)
         {
             ripple = std::max({ripple, std::abs(db(std::abs(a))), std::abs(db(std::abs(b)))});
-            phase = std::max(phase, phaseError(b / a, 90));
+            phase = std::max(phase, phaseError(b / a, -90));
         };
         sweep(order, rate, 20, rate / 2 - 20, [&](int bin, double) { measure(iFft[bin], qFft[bin]); });
         for (double hz : {20., rate / 2 - 20})
             measure(response(i, hz, rate), response(q, hz, rate));
 
-        check(filter.getLatencySamples() == 0 && i[0] == 0 && q[0] > 0, "IIR zero buffering and direct Q");
+        check(filter.getLatencySamples() == 0 && i[0] == 0 && q[0] < 0, "IIR zero buffering and direct Q");
         check(ripple < 0.02 && phase < 0.15, "IIR orthogonality and magnitude");
         std::cout << "Hilbert IIR fs=" << rate << " delay=0 max_ripple_dB=" << ripple
                   << " max_phase_deg=" << phase << '\n';
@@ -441,6 +444,14 @@ void testCrossfader()
     const double retargetHf = highBandDbfs(output);
     check(output[retrigger + 576] == q[retrigger + 576], "FULL rotation combines I and Q");
 
+    fade.prepare(fs, 1, PhaseAlignmentEngine::liveFadeMs);
+    render(0, start, output);
+    fade.setPhase(pi);
+    render(start, frames, output);
+    const double liveHf = highBandDbfs(output);
+    check(liveHf < -52, "LIVE shortened fade energy above 500 Hz");
+    std::cout << "LIVE 9ms flip high_band_dBFS=" << liveHf << '\n';
+
     fade.reset(pi, DualBranchCrossfader::Mode::light);
     render(0, 8, output, true);
     for (int frame = 0; frame < 8; ++frame)
@@ -523,6 +534,798 @@ void testRealtime()
     crossfader.setPhase(pi);
     realtime("Crossfader", left, right, [&](auto in, auto out, auto, int frames) { crossfader.process(in, in, out, frames); });
 }
+using Engine = PhaseAlignmentEngine;
+
+void testPhaseConventionAndBasis()
+{
+    constexpr int frames = 32768;
+    constexpr double ref = 60;
+    std::vector<float> source(frames), i(frames), q(frames), y(frames), exact(frames);
+    std::vector<double> dsource(frames), di(frames), dq(frames), dy(frames);
+    source[0] = dsource[0] = 1;
+    const float* x[] {source.data()};
+    float* ip[] {i.data()};
+    float* qp[] {q.data()};
+    float* yp[] {y.data()};
+    const double* dx[] {dsource.data()};
+    double* dip[] {di.data()};
+    double* dqp[] {dq.data()};
+    double* dyp[] {dy.data()};
+    LinearPhaseHilbertFIR fir;
+    fir.prepare(fs, 1);
+    fir.process(x, ip, qp, frames);
+    const double firPhase = degrees(std::arg(-response(q, ref, fs) / response(i, ref, fs)));
+    EllipticHilbertIIR iir;
+    iir.prepare(fs, 1);
+    iir.process(dx, dip, dqp, frames);
+    const double iirPhase = degrees(std::arg(-response(dq, ref, fs) / response(di, ref, fs)));
+    LiveSubTaperAllPass live;
+    live.prepare(fs, 1, pi / 2);
+    live.process(dx, dyp, frames);
+    const double livePhase = degrees(std::arg(response(dy, ref, fs)));
+    SubTaperAllPassFIR taper;
+    taper.prepare(fs, 1, pi / 2);
+    taper.process(x, yp, frames);
+    const int delay = taper.getLatencySamples();
+    const double taperPhase = degrees(std::arg(response(y, ref, fs) * std::polar(1.0, 2 * pi * ref * delay / fs)));
+    for (const double phase : {firPhase, iirPhase, taperPhase, livePhase})
+        check(std::abs(phase - 90) < 1, "M2 common positive phase convention");
+    std::cout << "M2 phase_deg FIR/IIR/SubFIR/SubLive=" << firPhase << '/' << iirPhase << '/'
+              << taperPhase << '/' << livePhase << '\n';
+
+    constexpr int size = 65536;
+    juce::dsp::FFT fft(16);
+    std::vector<std::complex<float>> h(size), kernel(size);
+    double worstDb = 0;
+    double worstTime = 0;
+    double sumTime = 0;
+    int calls = 0;
+    std::size_t allocationCount = 0;
+    for (const double angle : {-180., -137., -90., -25., 0., 15., 48., 90., 135., 180.})
+    {
+        const auto before = std::chrono::steady_clock::now();
+        {
+            AllocationGuard guard(allocationCount);
+            taper.setPhase(angle * pi / 180);
+        }
+        const double elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - before).count();
+        worstTime = std::max(worstTime, elapsed);
+        sumTime += elapsed;
+        ++calls;
+        taper.reset();
+        taper.process(x, yp, frames);
+        h[0] = h[size / 2] = 1;
+        for (int bin = 1; bin < size / 2; ++bin)
+        {
+            const double hz = bin * fs / size;
+            const double dc = std::min(1.0, hz / 15);
+            const double w = std::clamp((hz - 120) / 180, 0.0, 1.0);
+            const double theta = angle * pi / 180 * 0.25 * (1 - std::cos(pi * dc)) * (1 + std::cos(pi * w));
+            h[bin] = std::polar(1.0f, static_cast<float>(theta));
+            h[size - bin] = std::conj(h[bin]);
+        }
+        fft.perform(h.data(), kernel.data(), true);
+        for (int k = -delay; k <= delay; ++k)
+        {
+            exact[k + delay] = static_cast<float>(kicklock::v2::detail::kaiser(k, delay))
+                * kernel[(size + k) % size].real();
+        }
+        const auto a = spectrum(y, 16), b = spectrum(exact, 16);
+        sweep(16, fs, 20, 20000, [&](int bin, double) {
+            worstDb = std::max(worstDb, std::abs(db(std::abs(a[bin]) / std::abs(b[bin]))));
+        });
+        worstDb = std::max(worstDb, std::abs(db(std::abs(response(y, 20, fs) / response(exact, 20, fs)))));
+    }
+    check(worstDb < 0.01 && allocationCount == 0, "M2 Chebyshev accuracy and setter allocations");
+    std::cout << "M2 Chebyshev delta_dB=" << worstDb << " mean_setPhase_us=" << sumTime / calls
+              << " worst_setPhase_us=" << worstTime << " allocations=" << allocationCount << '\n';
+}
+
+double crest(std::span<const float> data)
+{
+    double peak = 0, energy = 0;
+    for (const double x : data)
+    {
+        peak = std::max(peak, std::abs(x));
+        energy += x * x;
+    }
+    return db(peak / std::sqrt(energy / data.size()));
+}
+
+struct OracleRoute
+{
+    Engine::LatencyMode latency;
+    Engine::RotationMode rotation;
+    const char* name;
+};
+
+constexpr int hitStart = 6144;
+constexpr int hitLength = 3840;
+constexpr int takeLength = 16384;
+constexpr int grid = 24;
+constexpr std::array materials {"52 Hz", "65.4 Hz", "808", "55 Hz saw"};
+
+void makeHit(std::vector<float>& bass, std::vector<float>& kick, int material, int phase, bool edm,
+             double glideSeconds = 0.035)
+{
+    double kickPhase = 0;
+    double bassPhase = phase * pi / 12;
+    for (int n = 0; n < takeLength; ++n)
+    {
+        const double t = std::max(0.0, (n - hitStart) / fs);
+        const double kickHz = edm ? 52 + 148 * std::pow(std::max(0.0, 1 - t / 0.015), 3)
+                                  : 50 + 150 * std::exp(-t / 0.004);
+        kick[n] = n < hitStart ? 0.0f
+            : static_cast<float>(0.65 * -std::expm1(-t / 0.001) * std::exp(-t / 0.09) * std::cos(kickPhase));
+        if (n >= hitStart)
+            kickPhase += 2 * pi * kickHz / fs;
+        if (material == 3)
+        {
+            double saw = 0;
+            for (int partial = 1; partial <= 30; ++partial)
+                saw += std::sin(partial * bassPhase) / partial;
+            bass[n] = static_cast<float>(0.4 * saw);
+        }
+        else
+            bass[n] = static_cast<float>(0.5 * std::cos(bassPhase));
+
+        const double bassHz = material == 0 ? 52 : material == 1 ? 65.4 : material == 2
+                           ? 45 + 40 * std::exp(-t / glideSeconds) : 55;
+        bassPhase += 2 * pi * bassHz / fs;
+    }
+    if (bass.size() >= 2 * takeLength)
+    {
+        std::copy_n(bass.begin(), takeLength, bass.begin() + takeLength);
+        std::copy_n(kick.begin(), takeLength, kick.begin() + takeLength);
+    }
+}
+
+struct OracleWindow
+{
+    int first, count, center = 0, width = 0;
+    double weight(int sample) const
+    {
+        return width == 0 ? 1.0
+            : 0.5 * (1 - std::cos(2 * pi * (first + sample - (center - width / 2)) / (width - 1)));
+    }
+};
+
+OracleWindow analysisWindow(Engine::LatencyMode mode, int onset, double optimizeMs)
+{
+    const bool studio = mode == Engine::LatencyMode::Studio;
+    const int width = studio ? 3072 : 1536;
+    const int limit = studio ? 3840 : 1536;
+    const int center = onset + static_cast<int>(std::lround(std::min(optimizeMs, studio ? 80.0 : 32.0) * fs / 1000));
+    const int first = std::max(onset, center - width / 2);
+    const int end = std::min(onset + limit, center + width / 2);
+    return {first, end - first, center, width};
+}
+
+struct OracleEnergy
+{
+    static constexpr int maxBasis = 11;
+    std::array<double, maxBasis> kickCross {};
+    std::array<std::array<double, maxBasis>, maxBasis> bassGram {};
+    double kick = 0, actualBass = 0, actualSum = 0;
+    int dimensions = 0;
+
+    struct Optimum { double sum = 0, bass = 0; };
+
+    Optimum oracle(bool light, bool taper) const
+    {
+        Optimum best;
+        for (int deg = -180; deg < 180; deg += light ? 180 : 1)
+        {
+            std::array<double, maxBasis> weights {};
+            const double radians = deg * pi / 180;
+            if (taper)
+            {
+                const double u = radians / pi;
+                // Interpolate the filter outputs at Chebyshev nodes.
+                for (int j = 0; j < dimensions; ++j)
+                {
+                    const auto phi = pi * (j + 0.5) / dimensions;
+                    double t0 = 1, t1 = u;
+                    double sum = 1;
+                    for (int k = 1; k < dimensions; ++k)
+                    {
+                        sum += 2 * t1 * std::cos(k * phi);
+                        const double next = 2 * u * t1 - t0;
+                        t0 = t1;
+                        t1 = next;
+                    }
+                    weights[j] = sum / dimensions;
+                }
+            }
+            else
+            {
+                weights[0] = std::cos(radians);
+                weights[1] = -std::sin(radians);
+            }
+
+            double cross = 0, bass = 0;
+            for (int i = 0; i < dimensions; ++i)
+            {
+                cross += 2 * weights[i] * kickCross[i];
+                for (int j = 0; j <= i; ++j)
+                    bass += weights[i] * weights[j] * bassGram[i][j] * (i == j ? 1 : 2);
+            }
+            if (const double total = kick + cross + bass; total > best.sum)
+                best = {total, bass};
+        }
+        return best;
+    }
+};
+
+struct OracleMetrics
+{
+    double worst = 100, best = -100, largestGap = -100;
+    double oracleWorst = 100, oracleBest = -100;
+
+    double spread() const { return best - worst; }
+
+    void add(const OracleEnergy& energy, bool light, bool taper)
+    {
+        const double gain = 10 * std::log10(energy.actualSum / (energy.kick + energy.actualBass));
+        worst = std::min(worst, gain);
+        best = std::max(best, gain);
+        const auto optimum = energy.oracle(light, taper);
+        const double oracleGain = 10 * std::log10(optimum.sum / (energy.kick + optimum.bass));
+        oracleWorst = std::min(oracleWorst, oracleGain);
+        oracleBest = std::max(oracleBest, oracleGain);
+        largestGap = std::max(largestGap, 10 * std::log10(optimum.sum / energy.actualSum));
+    }
+};
+
+class OracleFixture
+{
+public:
+    explicit OracleFixture(OracleRoute requested)
+        : route(requested), live(route.latency == Engine::LatencyMode::Live),
+          taper(route.rotation == Engine::RotationMode::SubTaper),
+          light(route.rotation == Engine::RotationMode::Light),
+          frames(live ? 2 * takeLength : takeLength),
+          bass(frames), kick(frames), rendered(frames), aligned(frames)
+    {
+        engine.prepare(fs, 1, route.latency);
+        if (taper)
+            taperFilter.prepare(fs, 1);
+        else if (live)
+            iir.prepare(fs, 1);
+        else
+            fir.prepare(fs, 1);
+        for (auto& signal : basis)
+            signal.resize(frames);
+    }
+
+    void render(int material, int phase, double optimizeMs, bool edm = false, double glideSeconds = 0.035)
+    {
+        makeHit(bass, kick, material, phase, edm, glideSeconds);
+        Engine::Settings settings;
+        settings.rotation = route.rotation;
+        settings.optimizeAtMs = optimizeMs;
+        engine.setSettings(settings);
+        engine.reset();
+        const float* in[] {bass.data()};
+        float* out[] {rendered.data()};
+        if (live)
+        {
+            // Keep first-hit telemetry for causal checks and then render an
+            // identical hit without resetting the engine or its learned phase.
+            engine.process(in, kick.data(), nullptr, out, aligned.data(), takeLength);
+            firstHit = engine.getTelemetry();
+            const float* nextIn[] {bass.data() + takeLength};
+            float* nextOut[] {rendered.data() + takeLength};
+            engine.process(nextIn, kick.data() + takeLength, nullptr, nextOut,
+                           aligned.data() + takeLength, takeLength);
+        }
+        else
+        {
+            engine.process(in, kick.data(), nullptr, out, aligned.data(), frames);
+            firstHit = engine.getTelemetry();
+        }
+        check(engine.getTelemetry().validHits == (live ? 2 : 1), "Oracle fixture gets a valid estimate for each hit");
+
+        if (taper)
+        {
+            for (int j = 0; j < OracleEnergy::maxBasis; ++j)
+            {
+                taperFilter.setPhase(pi * std::cos(pi * (j + 0.5) / OracleEnergy::maxBasis));
+                taperFilter.reset();
+                float* basisOut[] {basis[j].data()};
+                taperFilter.process(in, basisOut, frames);
+            }
+        }
+        else if (live)
+        {
+            iir.reset();
+            std::vector<double> x(bass.begin(), bass.end()), i(frames), q(frames);
+            const double* input[] {x.data()};
+            double* outputI[] {i.data()};
+            double* outputQ[] {q.data()};
+            iir.process(input, outputI, outputQ, frames);
+            std::copy(i.begin(), i.end(), basis[0].begin());
+            std::copy(q.begin(), q.end(), basis[1].begin());
+        }
+        else
+        {
+            fir.reset();
+            float* outputI[] {basis[0].data()};
+            float* outputQ[] {basis[1].data()};
+            fir.process(in, outputI, outputQ, frames);
+        }
+    }
+
+    OracleEnergy causalOracleEnergy() const
+    {
+        // Independent sample-indexed accumulation, using the exact unrotated
+        // IIR branches and three identically configured low-pass filters.
+        using LowPass = kicklock::v2::AnalyticPhaseEstimator::LowPass;
+        LowPass kickFilter, iFilter, qFilter;
+        for (auto* filter : {&kickFilter, &iFilter, &qFilter})
+            filter->prepare(fs);
+        OracleEnergy energy;
+        energy.dimensions = 2;
+        const auto first = firstHit.lastOnset + 240;
+        const auto end = firstHit.lastOnset + 1104;
+        check(firstHit.lastDecision == end - 1, "LIVE decision ends at 23 ms after onset");
+        const double cosine = std::cos(firstHit.angleRadians);
+        const double sine = std::sin(firstHit.angleRadians);
+        for (int n = 0; n < end; ++n)
+        {
+            const double k = kickFilter.process(kick[n]);
+            const double i = iFilter.process(basis[0][n]);
+            const double q = qFilter.process(basis[1][n]);
+            if (n < first)
+                continue;
+            const double w = 0.5 * (1 - std::cos(pi * std::min(1.0, (n - first) / 192.0)));
+            const double bass = cosine * i - sine * q;
+            energy.kick += w * k * k;
+            energy.kickCross[0] += w * k * i;
+            energy.kickCross[1] += w * k * q;
+            energy.bassGram[0][0] += w * i * i;
+            energy.bassGram[1][0] += w * i * q;
+            energy.bassGram[1][1] += w * q * q;
+            energy.actualBass += w * bass * bass;
+            energy.actualSum += w * (k + bass) * (k + bass);
+        }
+        return energy;
+    }
+
+    OracleEnergy measure(OracleWindow window) const
+    {
+        const int pdc = engine.getLatencySamples();
+        const int basisDelay = taper ? taperFilter.getLatencySamples() : live ? 0 : fir.getLatencySamples();
+        OracleEnergy energy;
+        energy.dimensions = taper ? OracleEnergy::maxBasis : 2;
+        for (int n = 0; n < window.count; ++n)
+        {
+            const int sample = window.first + n;
+            const double w = window.weight(n);
+            const double k = aligned[sample + pdc], b = rendered[sample + pdc];
+            energy.kick += w * k * k;
+            energy.actualBass += w * b * b;
+            energy.actualSum += w * (k + b) * (k + b);
+            for (int i = 0; i < energy.dimensions; ++i)
+            {
+                const double x = basis[i][sample + basisDelay];
+                energy.kickCross[i] += w * k * x;
+                for (int j = 0; j <= i; ++j)
+                    energy.bassGram[i][j] += w * x * basis[j][sample + basisDelay];
+            }
+        }
+        return energy;
+    }
+
+    OracleRoute route;
+    bool live, taper, light;
+    int frames;
+    Engine engine;
+    LinearPhaseHilbertFIR fir;
+    EllipticHilbertIIR iir;
+    SubTaperAllPassFIR taperFilter;
+    std::vector<float> bass, kick, rendered, aligned;
+    std::array<std::vector<float>, OracleEnergy::maxBasis> basis;
+    Engine::Telemetry firstHit;
+};
+
+void printOracle(const char* label, const char* material, const OracleMetrics& result)
+{
+    std::cout << label << " bass=" << material << " worst_dB=" << result.worst
+              << " gap_dB=" << result.largestGap << " spread_dB=" << result.spread() << '\n';
+}
+
+void testEngineSweep()
+{
+    const std::array routes {
+        OracleRoute{Engine::LatencyMode::Studio, Engine::RotationMode::Full, "Studio/Full"},
+        OracleRoute{Engine::LatencyMode::Studio, Engine::RotationMode::SubTaper, "Studio/SubTaper"},
+        OracleRoute{Engine::LatencyMode::Studio, Engine::RotationMode::Light, "Studio/Light"},
+        OracleRoute{Engine::LatencyMode::Short, Engine::RotationMode::Full, "Short/Full"},
+        OracleRoute{Engine::LatencyMode::Live, Engine::RotationMode::Full, "Live/Full"}
+    };
+    for (const auto route : routes)
+    {
+        OracleFixture fixture(route);
+        const bool studio = route.latency == Engine::LatencyMode::Studio;
+        const double optimize = studio ? 36 : 16;
+        double latestFinish = 0;
+        for (int material = 0; material < static_cast<int>(materials.size()); ++material)
+        {
+            OracleMetrics result, repeated, causal;
+            double crestError = 0;
+            for (int phase = 0; phase < grid; ++phase)
+            {
+                fixture.render(material, phase, optimize);
+                const auto onset = static_cast<int>(fixture.firstHit.lastOnset);
+                const auto decision = static_cast<int>(fixture.firstHit.lastDecision);
+                const auto window = fixture.live ? OracleWindow{hitStart + 1632, 2208}
+                                                : analysisWindow(route.latency, onset, optimize);
+                result.add(fixture.measure(window), fixture.light, fixture.taper);
+                if (fixture.live)
+                {
+                    repeated.add(fixture.measure({takeLength + hitStart, hitLength}), false, false);
+                    causal.add(fixture.causalOracleEnergy(), false, false);
+                    check(decision + 432 <= window.first, "LIVE target starts after fade");
+                    latestFinish = std::max(latestFinish, (decision + 432 - hitStart) * 1000 / fs);
+                    check(fixture.aligned[hitStart + 71] == fixture.kick[hitStart + 71],
+                          "LIVE kick remains sample-aligned");
+                }
+                if (fixture.light && material == 3)
+                {
+                    const auto original = std::span<const float>(fixture.bass).subspan(window.first, window.count);
+                    const auto output = std::span<const float>(fixture.rendered).subspan(
+                        window.first + fixture.engine.getLatencySamples(), window.count);
+                    crestError = std::max(crestError, std::abs(crest(output) - crest(original)));
+                }
+                if (studio)
+                    check(decision == window.first + window.count - 1 && hitStart + 4608 - decision >= 768,
+                          "Studio decision ends clipped window with at least 16 ms before attack");
+                if (!studio && !fixture.live)
+                    check(decision == window.first + window.count - 1, "Short decision ends clipped window");
+            }
+            printOracle(route.name, materials[material], result);
+            if (fixture.light)
+            {
+                check(result.largestGap <= 0.15 && result.worst >= 0, "Studio Light oracle and nonnegative gain");
+                if (material == 3)
+                {
+                    check(crestError <= 0.01, "Studio Light preserves saw crest");
+                    std::cout << "Light saw crest_error_dB=" << crestError << '\n';
+                }
+            }
+            else if (studio)
+                check(result.largestGap <= 0.05 && result.spread() <= 0.10, "Studio oracle and phase spread");
+            else if (!fixture.live)
+            {
+                const double oracleSpread = result.oracleBest - result.oracleWorst;
+                const double spreadLimit = material == 3 ? oracleSpread + 0.05 : 0.15;
+                check(result.largestGap <= 0.15 && result.spread() <= spreadLimit,
+                      "Short oracle and material-specific phase spread");
+                if (material == 3)
+                    std::cout << "Short saw oracle_spread_dB=" << oracleSpread
+                              << " engine_spread_dB=" << result.spread() << '\n';
+            }
+            else
+            {
+                printOracle("Live/Full repeat 0..80ms", materials[material], repeated);
+                printOracle("Live/Full causal 5..23ms", materials[material], causal);
+                check(causal.largestGap <= 0.15, "LIVE matches the sample-aligned causal energy oracle");
+                if (material == 0)
+                    check(result.largestGap <= 0.25 && result.spread() <= 0.25 && result.worst > 1.5,
+                          "LIVE 52 Hz post-transition oracle, spread and gain");
+                if (material == 3)
+                    check(result.worst > 1, "LIVE saw exceeds incoherent sum by 1 dB after fade");
+            }
+        }
+        if (fixture.live)
+        {
+            check(latestFinish >= 32 && latestFinish <= 33, "LIVE switches fully between 32 and 33 ms");
+            std::cout << "LIVE latest_fade_end_ms=" << latestFinish << '\n';
+        }
+    }
+}
+
+void testOptimizeAndEdm()
+{
+    OracleFixture full({Engine::LatencyMode::Studio, Engine::RotationMode::Full, "Studio/Full"});
+    std::array<std::array<double, 2>, 2> crossEnergy {};
+    for (const double optimize : {0., 20., 55., 80.})
+    {
+        OracleMetrics metrics;
+        int first = 0, end = 0;
+        for (int phase = 0; phase < grid; ++phase)
+        {
+            full.render(1, phase, optimize);
+            const int onset = static_cast<int>(full.firstHit.lastOnset);
+            const auto window = analysisWindow(full.route.latency, onset, optimize);
+            check(full.firstHit.lastDecision == window.first + window.count - 1,
+                  "Optimize At clips both ends without shifting the Hann center");
+            metrics.add(full.measure(window), false, false);
+            if (optimize == 20 || optimize == 55)
+            {
+                const int setting = optimize == 20 ? 0 : 1;
+                crossEnergy[setting][0] += full.measure(analysisWindow(full.route.latency, onset, 20)).actualSum;
+                crossEnergy[setting][1] += full.measure(analysisWindow(full.route.latency, onset, 55)).actualSum;
+            }
+            first = window.first - onset;
+            end = first + window.count;
+        }
+        if (optimize == 20 || optimize == 55)
+            check(metrics.largestGap <= 0.05, "Optimize At matches its local oracle");
+        std::cout << "Optimize At=" << optimize << " window_ms=" << first * 1000 / fs << ".." << end * 1000 / fs
+                  << " worst_dB=" << metrics.worst << " gap_dB=" << metrics.largestGap << '\n';
+    }
+
+    const double earlyAdvantage = 10 * std::log10(crossEnergy[0][0] / crossEnergy[1][0]);
+    const double lateAdvantage = 10 * std::log10(crossEnergy[1][1] / crossEnergy[0][1]);
+    check(earlyAdvantage > 0 && lateAdvantage > 0, "Optimize At favors the selected local window");
+    std::cout << "Optimize At cross-window advantage_dB early=" << earlyAdvantage
+              << " late=" << lateAdvantage << '\n';
+
+    OracleFixture shortRoute({Engine::LatencyMode::Short, Engine::RotationMode::Full, "Short/Full"});
+    for (const double optimize : {0., 16., 32., 80.})
+    {
+        shortRoute.render(0, 5, optimize);
+        const auto onset = static_cast<int>(shortRoute.firstHit.lastOnset);
+        const auto window = analysisWindow(shortRoute.route.latency, onset, optimize);
+        check(shortRoute.firstHit.lastDecision == window.first + window.count - 1
+              && window.first >= onset && window.first + window.count <= onset + 1536,
+              "Short clipped Hann stays within 0..32 ms");
+    }
+
+    OracleFixture sub({Engine::LatencyMode::Studio, Engine::RotationMode::SubTaper, "Studio/SubTaper"});
+    for (auto* fixture : {&full, &sub})
+        for (const int material : {0, 2})
+        {
+            OracleMetrics metrics;
+            for (int phase = 0; phase < grid; ++phase)
+            {
+                fixture->render(material, phase, 36, true);
+                metrics.add(fixture->measure({hitStart, hitLength}), false, fixture->taper);
+            }
+            printOracle(fixture->taper ? "EDM Studio/SubTaper" : "EDM Studio/Full", materials[material], metrics);
+            check(metrics.worst > 1.5, "EDM full hit is over 1.5 dB above the incoherent sum");
+        }
+    OracleFixture live({Engine::LatencyMode::Live, Engine::RotationMode::Full, "Live/Full"});
+    for (const int material : {0, 2})
+    {
+        OracleMetrics metrics;
+        for (int phase = 0; phase < grid; ++phase)
+        {
+            // Test a fast EDM 808 glide separately from the 35-ms glide
+            // retained in the slow-sweep diagnostics and Studio regression.
+            live.render(material, phase, 36, true, 0.008);
+            metrics.add(live.measure({hitStart + 1632, 2208}), false, false);
+        }
+        printOracle("EDM Live/Full 34..80ms", materials[material], metrics);
+        check(metrics.worst > (material == 0 ? 1.5 : 0.5), "EDM LIVE exceeds constructive gain threshold after fade");
+    }
+}
+
+void testEngineTimingAndRealtime()
+{
+    KickOnsetDetector detector;
+    detector.prepare(fs);
+    detector.setParameters(-24, 100);
+    int triggers = 0;
+    for (int i = 0; i < 6000; ++i)
+    {
+        const double sample = (i < 500 || (i >= 2400 && i < 2700) || i >= 5400)
+            ? std::cos(2 * pi * 62 * i / fs) * 0.5 : 0;
+        triggers += detector.processSample(sample, sample);
+    }
+    check(triggers == 2, "M2 onset hold suppresses double trigger");
+    check(MusicalTime::milliseconds(MusicalTime::Unit::DottedEighth, 0, 120) == 375,
+          "M2 musical units");
+
+    Engine engine;
+    engine.prepare(fs, 1, Engine::LatencyMode::Studio);
+    Engine::Settings settings;
+    settings.align = Engine::AlignMode::Static;
+    engine.setSettings(settings);
+    engine.triggerAutoAlignOnce();
+    constexpr int frames = 60000;
+    std::vector<float> bass(frames), kick(frames), out(frames);
+    const auto render = [&](int offset, int count)
+    {
+        const float* input[] {bass.data() + offset};
+        float* output[] {out.data() + offset};
+        engine.process(input, kick.data() + offset, nullptr, output, nullptr, count);
+    };
+    constexpr double target = pi / 3;
+    for (int i = 0; i < frames; ++i)
+    {
+        bass[i] = static_cast<float>(0.6 * std::cos(2 * pi * 60 * i / fs));
+        if (i >= 6000 && i < 46000 && (i - 6000) % 12000 < 4600)
+            kick[i] = static_cast<float>(0.6 * std::cos(2 * pi * 60 * i / fs + target));
+    }
+    render(0, frames);
+    const auto staticInfo = engine.getTelemetry();
+    check(staticInfo.autoAlign == Engine::AutoAlignStatus::Complete && staticInfo.autoAlignHits == 4
+           && std::abs(degrees(staticInfo.foundRadians - target)) < 5, "M2 Static completes after four hits");
+    std::cout << "M2 onset_triggers=" << triggers << " static_hits=" << staticInfo.autoAlignHits
+              << " static_angle_deg=" << degrees(staticInfo.foundRadians) << '\n';
+
+    engine.prepare(fs, 1, Engine::LatencyMode::Live);
+    settings.align = Engine::AlignMode::Follow;
+    engine.setSettings(settings);
+    // Capture the IIR phase at the test frequency to specify the optimal
+    // compensation relative to the processed I branch.
+    EllipticHilbertIIR iir;
+    iir.prepare(fs, 1);
+    std::vector<double> impulse(32768), i(impulse.size()), q(impulse.size());
+    impulse.front() = 1;
+    const double* ip[] {impulse.data()};
+    double* opI[] {i.data()};
+    double* opQ[] {q.data()};
+    iir.process(ip, opI, opQ, static_cast<int>(impulse.size()));
+    const double iPhase = std::arg(response(i, 60, fs));
+    for (int n = 0; n < frames; ++n)
+        kick[n] = static_cast<float>(0.6 * std::cos(2 * pi * 60 * n / fs + iPhase + target));
+    render(0, frames / 2);
+    const auto decision = engine.getTelemetry().lastDecision;
+    const double followed = engine.getTelemetry().angleRadians;
+    for (int n = frames / 2; n < frames * 3 / 4; ++n)
+        kick[n] = static_cast<float>(0.6 * std::cos(2 * pi * 60 * n / fs + iPhase + target + 5 * pi / 180));
+    std::fill(kick.begin() + frames * 3 / 4, kick.end(), 1e-5f);
+    render(frames / 2, frames / 2);
+    check(std::abs(degrees(followed - target)) < 5, "M2 Follow converges at the IIR output");
+    check(engine.getTelemetry().lastDecision == decision, "M2 Follow holds under 12 degrees and silence");
+    std::cout << "M2 Follow angle_deg=" << degrees(followed) << " retained_deg="
+              << degrees(engine.getTelemetry().angleRadians) << '\n';
+
+    std::array<float, 1024> left {}, right {}, side {}, a {}, b {}, aligned {};
+    const float* input[] {left.data(), right.data()};
+    float* output[] {a.data(), b.data()};
+    for (const auto rate : {44100., 48000., 96000., 192000.})
+        for (auto latency : {Engine::LatencyMode::Studio, Engine::LatencyMode::Short, Engine::LatencyMode::Live})
+        {
+            engine.prepare(rate, 2, latency);
+            settings.align = Engine::AlignMode::PerHit;
+            settings.thresholdDb = -40;
+            engine.setSettings(settings);
+            const int expected = latency == Engine::LatencyMode::Live ? 0
+                : latency == Engine::LatencyMode::Studio ? int(std::lround(rate * 0.096))
+                : rate <= 48000 ? 2048 : rate <= 96000 ? 4096 : 8192;
+            std::size_t allocations = 0;
+            int nonFinite = 0, decisions = 0;
+            double stereoDelta = 0;
+            for (auto rotation : {Engine::RotationMode::Full, Engine::RotationMode::SubTaper, Engine::RotationMode::Light})
+                for (auto align : {Engine::AlignMode::PerHit, Engine::AlignMode::Follow, Engine::AlignMode::Static})
+                {
+                    engine.reset();
+                    settings.rotation = rotation;
+                    settings.align = align;
+                    settings.manualPhaseOffsetDeg = 30;
+                    {
+                        AllocationGuard guard(allocations);
+                        engine.setSettings(settings);
+                        engine.triggerAutoAlignOnce();
+                    }
+                    check(engine.getLatencySamples() == expected, "M2 PDC invariant");
+                    int sample = 0;
+                    for (int block : blocks)
+                        for (int repeat = 0; repeat < 8; ++repeat)
+                        {
+                            for (int n = 0; n < block; ++n, ++sample)
+                            {
+                                left[n] = static_cast<float>(0.6 * std::cos(2 * pi * 60 * sample / rate));
+                                right[n] = -left[n];
+                                side[n] = sample > int(rate * 0.03) && sample < int(rate * 0.15) ? left[n] : 0;
+                            }
+                            // Identical magnitudes with inversion in a trial without
+                            // signal on the summed bass analysis input.
+                            {
+                                AllocationGuard guard(allocations);
+                                engine.process(input, side.data(), nullptr, output, aligned.data(), block);
+                            }
+                            for (int n = 0; n < block; ++n)
+                            {
+                                nonFinite += !std::isfinite(a[n]) + !std::isfinite(b[n]) + !std::isfinite(aligned[n]);
+                                stereoDelta = std::max(stereoDelta, std::abs(double(a[n]) + b[n]));
+                            }
+                        }
+                    // A coherent stereo trial forces actual event decisions and
+                    // coefficient changes under the guard as well.
+                    if (align == Engine::AlignMode::PerHit)
+                    {
+                        engine.reset();
+                        sample = 0;
+                        for (int block : blocks)
+                            for (int repeat = 0; repeat < 16; ++repeat)
+                            {
+                                for (int n = 0; n < block; ++n, ++sample)
+                                {
+                                    const auto phase = 2 * pi * 60 * sample / rate;
+                                    left[n] = static_cast<float>(0.6 * std::cos(phase));
+                                    right[n] = static_cast<float>(0.6 * std::cos(phase + 0.3));
+                                    side[n] = sample >= int(rate * 0.03) && sample < int(rate * 0.16)
+                                        ? static_cast<float>(0.6 * std::cos(phase + 1.8)) : 0;
+                                }
+                                {
+                                    AllocationGuard guard(allocations);
+                                    engine.process(input, side.data(), nullptr, output, aligned.data(), block);
+                                }
+                                for (int n = 0; n < block; ++n)
+                                    nonFinite += !std::isfinite(a[n]) + !std::isfinite(b[n]) + !std::isfinite(aligned[n]);
+                            }
+                        decisions += engine.getTelemetry().validHits;
+                    }
+                }
+            check(allocations == 0 && nonFinite == 0 && stereoDelta < 1e-6 && decisions >= 3,
+                  "M2 realtime, stereo polarity and guarded hit decisions");
+            std::cout << "M2 engine fs=" << rate << " pdc=" << expected << " allocations=" << allocations
+                      << " nonfinite=" << nonFinite << " stereo_null=" << stereoDelta
+                      << " guarded_hit_decisions=" << decisions << '\n';
+        }
+}
+
+void testSawHarmonicAndStereo()
+{
+    constexpr int frames = 26500;
+    constexpr int crestStart = 11000;
+    constexpr int crestSize = 9600;
+    Engine engine;
+    engine.prepare(fs, 2, Engine::LatencyMode::Studio);
+    Engine::Settings configuration;
+    const int pdc = engine.getLatencySamples();
+    Stereo input(frames), audio(frames);
+    std::vector<float> kick(frames);
+    makeHit(input.left, kick, 3, 0, false);
+    for (int n = takeLength; n < frames; ++n)
+    {
+        double saw = 0;
+        for (int partial = 1; partial <= 30; ++partial)
+            saw += std::sin(partial * 2 * pi * 55 * n / fs) / partial;
+        input.left[n] = static_cast<float>(0.4 * saw);
+    }
+    input.right = input.left;
+    const float* in[] {input.left.data(), input.right.data()};
+    float* out[] {audio.left.data(), audio.right.data()};
+
+    configuration.align = Engine::AlignMode::Static;
+    configuration.manualPhaseOffsetDeg = 90;
+    for (auto rotation : {Engine::RotationMode::SubTaper, Engine::RotationMode::Full})
+    {
+        configuration.rotation = rotation;
+        engine.setSettings(configuration);
+        engine.reset();
+        engine.process(in, nullptr, nullptr, out, nullptr, frames);
+        const double delta = crest(std::span<const float>(audio.left).subspan(crestStart + pdc, crestSize))
+                           - crest(std::span<const float>(input.left).subspan(crestStart, crestSize));
+        std::cout << "M2 saw crest shift_dB=" << delta << " route="
+                  << (rotation == Engine::RotationMode::Full ? "Full" : "SubTaper") << '\n';
+    }
+
+    configuration.rotation = Engine::RotationMode::SubTaper;
+    configuration.manualPhaseOffsetDeg = 180;
+    engine.setSettings(configuration);
+    engine.reset();
+    for (int n = 0; n < frames; ++n)
+    {
+        const double sub = 2 * pi * 60 * n / fs;
+        const double harmonic = 2 * pi * 840 * n / fs;
+        input.left[n] = static_cast<float>(0.55 * std::cos(sub) + 0.2 * std::cos(harmonic));
+        input.right[n] = static_cast<float>(0.55 * std::cos(sub + pi / 6) + 0.2 * std::cos(harmonic + pi / 6));
+    }
+    engine.process(in, nullptr, nullptr, out, nullptr, frames);
+    const auto slice = [](const std::vector<float>& values, int start)
+    {
+        return std::vector<float>(values.begin() + start, values.begin() + start + 4800);
+    };
+    const auto left = slice(audio.left, pdc + 14400);
+    const auto right = slice(audio.right, pdc + 14400);
+    const auto original = slice(input.left, 14400);
+    const double highError = phaseError(response(left, 840, fs) / response(original, 840, fs), 0);
+    const double stereoError = phaseError(response(right, 60, fs) / response(left, 60, fs), 30);
+    check(highError < 2, "M2 SubTaper preserves the 840-Hz harmonic phase");
+    check(stereoError < 0.1, "M2 stereo preserves a nontrivial phase offset");
+    std::cout << "M2 SubTaper 840Hz_phase_error_deg=" << highError
+              << " stereo_30deg_error_deg=" << stereoError << '\n';
+}
+
+
 }
 
 int main()
@@ -534,5 +1337,10 @@ int main()
     testSubTaper();
     testCrossfader();
     testRealtime();
+    testPhaseConventionAndBasis();
+    testEngineSweep();
+    testOptimizeAndEdm();
+    testEngineTimingAndRealtime();
+    testSawHarmonicAndStereo();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
