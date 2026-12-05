@@ -94,6 +94,16 @@ enable_testing()
 add_subdirectory(tests)
 add_subdirectory(tests/v2)
 
+if(MSVC)
+    foreach(target IN ITEMS KickLock KickLock_VST3 KickLock_Standalone
+            KickLockDspTests KickLockFastTests KickLockAudioSmokeTests
+            KickLockAudioAcceptanceTests KickLockAudioStressTests
+            KickLockHostAcceptanceTests KickLockGuiAcceptanceTests
+            KickLockMalformedStateTests KickLockV2DspTests)
+        target_compile_options(${target} PRIVATE /utf-8)
+    endforeach()
+endif()
+
 option(KICKLOCK_ENABLE_PLUGINVAL "Download pluginval and register a VST3 validation test" ON)
 if(KICKLOCK_ENABLE_PLUGINVAL)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/Pluginval.cmake)

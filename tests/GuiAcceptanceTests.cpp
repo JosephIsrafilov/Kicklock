@@ -86,6 +86,7 @@ public:
         const juce::ScopedJuceInitialiser_GUI js;
         lifecycle();
         controls();
+        valueFormattingAndLayout();
         liveScope();
         screenshots();
     }
@@ -110,14 +111,14 @@ private:
                 scale->setSelectedId(i + 1, juce::sendNotificationSync);
                 expectEquals(editor->getWidth(), juce::roundToInt(920 * factors[i]));
                 expectEquals(editor->getHeight(), juce::roundToInt(580 * factors[i]));
-                expect(click(*editor, "Manual / Advanced ▾", true));
+                expect(click(*editor, "Manual / Advanced", true));
                 expect(advanced->isVisible());
                 expectEquals(editor->getHeight(), juce::roundToInt(710 * factors[i]));
                 auto* surface = named(*editor, "KickLock 2");
                 expect(surface != nullptr && surface->getLocalBounds().contains(advanced->getBounds()));
                 for (auto* child : advanced->getChildren())
                     expect(advanced->getLocalBounds().contains(child->getBounds()));
-                expect(click(*editor, "Manual / Advanced ▾", true));
+                expect(click(*editor, "Manual / Advanced", true));
                 expect(!advanced->isVisible());
             }
             expect(click(*editor, "Dark"));
@@ -190,6 +191,52 @@ private:
         expectWithinAbsoluteError(get(p, "v2_optimize_at_ms"), moved, 0.01f);
         auto* opt = named<juce::Slider>(*editor, "Optimize At");
         expect(opt != nullptr && std::abs(opt->getValue() - moved) < 0.01);
+    }
+
+    void valueFormattingAndLayout()
+    {
+        beginTest("M4.1: value units, scale labels and aligned main dials");
+        KickLockAudioProcessor p;
+        KickLockAudioProcessorEditor editor(p);
+        auto* scale = named<juce::ComboBox>(editor, "UI Scale");
+        expect(scale != nullptr);
+        if (scale != nullptr)
+        {
+            expectGreaterOrEqual(scale->getWidth(), 72);
+            juce::Label layout;
+            scale->getLookAndFeel().positionComboBoxText(*scale, layout);
+            for (int i = 0; i < scale->getNumItems(); ++i)
+            {
+                const auto width = juce::GlyphArrangement::getStringWidthInt(layout.getFont(), scale->getItemText(i));
+                expect(layout.getBorderSize().subtractedFrom(layout.getLocalBounds()).getWidth() >= width + 4,
+                       "Scale item fits without truncation: " + scale->getItemText(i) + " (text " + juce::String(width)
+                       + " px, available " + juce::String(layout.getBorderSize().subtractedFrom(layout.getLocalBounds()).getWidth()) + " px)");
+            }
+        }
+        const auto* threshold = named(editor, "Threshold Control");
+        expect(threshold != nullptr && threshold->getHeight() == 77);
+        if (threshold != nullptr)
+            for (const auto* dialName : {"Optimize At Control", "ReTrigger Control", "Duck Amount Control", "Sub Mono Control"})
+            {
+                const auto* dial = named(editor, dialName);
+                expect(dial != nullptr && dial->getY() == threshold->getY()
+                    && dial->getWidth() == threshold->getWidth() && dial->getHeight() == threshold->getHeight(), dialName);
+            }
+        expect(click(editor, "Manual / Advanced", true));
+        const auto checkValue = [&](const char* dialName, double value, const juce::String& expected)
+        {
+            auto* slider = named<juce::Slider>(editor, dialName);
+            expect(slider != nullptr, dialName);
+            if (slider != nullptr)
+                expectEquals(slider->getTextFromValue(value), expected, dialName);
+        };
+        checkValue("Delay", 0, "0.00 ms");
+        checkValue("Filter Freq", 50, "50 Hz");
+        checkValue("Crossover Freq", 150, "150 Hz");
+        checkValue("Sub-Taper Freq", 120.000009, "120 Hz");
+        checkValue("Duck Crossover", 139.999995, "140 Hz");
+        auto* phase = named<juce::Slider>(editor, "Manual Phase");
+        expect(phase != nullptr && phase->getTextFromValue(64).endsWithChar(0x00b0));
     }
 
     void liveScope()
@@ -273,7 +320,7 @@ private:
         expect(click(editor, "Dark"));
         save("m4-light-default.png", 580);
         expect(click(editor, "Dark"));
-        expect(click(editor, "Manual / Advanced ▾", true));
+        expect(click(editor, "Manual / Advanced", true));
         save("m4-dark-advanced.png", 710);
     }
 };

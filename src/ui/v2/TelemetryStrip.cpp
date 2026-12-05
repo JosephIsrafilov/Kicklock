@@ -41,7 +41,7 @@ void TelemetryStrip::ClashCell::setHit(kicklock::v2::ScopeFrame::ClashHit next)
         return;
     hit = next;
     setTooltip(hit.seq == 0 ? juce::String("No kick captured") : "Hit " + juce::String(hit.seq)
-        + (hit.valid ? "  /  " + signedValue(hit.thetaDeg) + "°" : "  /  No phase estimate")
+        + (hit.valid ? "  /  " + signedValue(hit.thetaDeg) + juce::String::fromUTF8("°") : "  /  No phase estimate")
         + "  /  Peak " + juce::String(hit.sumPeakDb, 1) + " dBFS");
     repaint();
 }
@@ -84,7 +84,7 @@ void TelemetryStrip::setFrame(const kicklock::v2::ScopeFrame& next)
     for (size_t i = 0; i < ordered.size(); ++i) clash[i].setHit(ordered[i]);
     if (autoChanged)
     {
-        autoAlign.setButtonText(frame.autoAlignOnceActive ? "Collecting 4 hits…" : "Auto Align Once");
+        autoAlign.setButtonText(frame.autoAlignOnceActive ? "Collecting 4 hits..." : "Auto Align Once");
         autoAlign.setToggleState(frame.autoAlignOnceActive, juce::dontSendNotification);
         autoAlign.setEnabled(!frame.autoAlignOnceActive);
     }
@@ -103,17 +103,18 @@ void TelemetryStrip::paint(juce::Graphics& g)
 {
     const auto& p = look.colours();
     panel(g, getLocalBounds().toFloat(), p, 7);
-    const auto caption = [&](const char* title, int x) { text(g, title, {x, 4, 140, 14}, p.muted, 9.5f, juce::Justification::centredLeft, true); };
+    const auto caption = [&](const juce::String& title, int x) { text(g, title, {x, 4, 140, 14}, p.muted, 9.5f, juce::Justification::centredLeft, true); };
+    const auto noValue = juce::String::fromUTF8("—");
     caption("COHERENCE", 13);
     const auto coherence = juce::roundToInt(frame.coherence * 100);
-    text(g, frame.frameSeq == 0 ? "—" : juce::String(coherence) + "%", {13, 17, 85, 23}, quality(frame.coherence, p), 20, juce::Justification::centredLeft, true);
+    text(g, frame.frameSeq == 0 ? noValue : juce::String(coherence) + "%", {13, 17, 85, 23}, quality(frame.coherence, p), 20, juce::Justification::centredLeft, true);
     caption("LAST HIT ANGLE", 118);
-    const auto angle = frame.rotationMode == 2 ? juce::String(juce::roundToInt(std::abs(frame.thetaDeg))) + "° LIGHT"
-                                               : signedValue(frame.thetaDeg) + "°";
-    text(g, frame.frameSeq == 0 ? juce::String("—") : angle, {118, 18, 116, 22}, p.text, 16, juce::Justification::centredLeft, true);
+    const auto angle = frame.rotationMode == 2 ? juce::String(juce::roundToInt(std::abs(frame.thetaDeg))) + juce::String::fromUTF8("° LIGHT")
+                                               : signedValue(frame.thetaDeg) + juce::String::fromUTF8("°");
+    text(g, frame.frameSeq == 0 ? noValue : angle, {118, 18, 116, 22}, p.text, 16, juce::Justification::centredLeft, true);
     caption("CLASH MAP   /   LAST 8 HITS", 250);
-    caption("PEAK  /  Δ dB", 455);
-    text(g, frame.frameSeq == 0 ? "—" : juce::String(frame.sumPeakDb, 1) + "  /  " + signedValue(frame.peakDeltaDb),
+    caption(juce::String::fromUTF8("PEAK  /  Δ dB"), 455);
+    text(g, frame.frameSeq == 0 ? noValue : juce::String(frame.sumPeakDb, 1) + "  /  " + signedValue(frame.peakDeltaDb),
          {455, 18, 109, 22}, p.text, 15, juce::Justification::centredLeft, true);
     if (frame.overZeroDb)
     {

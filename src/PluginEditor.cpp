@@ -4,6 +4,7 @@
 #include "ui/v2/ScopeView.h"
 #include "ui/v2/TelemetryStrip.h"
 #include "dsp/v2/DspMath.h"
+#include <string_view>
 
 namespace
 {
@@ -64,7 +65,7 @@ struct Dial final : juce::Component
         label.setJustificationType(juce::Justification::centred);
         addAndMakeVisible(label);
         slider.setName(name);
-        slider.setTooltip(juce::String(name) + " — double-click dial to reset; click the value to type");
+        slider.setTooltip(juce::String(name) + " - double-click dial to reset; click the value to type");
         slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
         slider.setRotaryParameters(juce::MathConstants<float>::pi * 1.24f, juce::MathConstants<float>::pi * 2.76f, true);
         slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, large ? 70 : 62, large ? 19 : 16);
@@ -72,6 +73,9 @@ struct Dial final : juce::Component
         slider.setDoubleClickReturnValue(true, parameter->convertFrom0to1(parameter->getDefaultValue()));
         addAndMakeVisible(slider);
         attachment = std::make_unique<APVTS::SliderAttachment>(state, id, slider);
+        const std::string_view parameterId(id);
+        if (parameterId == "v2_sub_taper_freq" || parameterId == "v2_duck_crossover")
+            slider.textFromValueFunction = [](double value) { return juce::String(juce::roundToInt(value)); };
         if (unit.isNotEmpty()) slider.setTextValueSuffix(unit);
     }
     void resized() override
@@ -115,6 +119,7 @@ public:
         bypassAttachment = std::make_unique<APVTS::ButtonAttachment>(p.apvts, "v2_bypass", bypass);
         theme.setTooltip("Switch dark / light appearance");
         theme.onClick = [this] { processor.setLightTheme(!processor.getLightTheme()); refreshPreferences(); };
+        advancedToggle.setName("Manual / Advanced");
         advancedToggle.setClickingTogglesState(true);
         advancedToggle.onClick = [this] { setAdvanced(advancedToggle.getToggleState()); };
         preset.setName("Factory Preset");
@@ -154,7 +159,7 @@ public:
             "crossover_freq", "v2_sub_taper_freq", "v2_duck_crossover", "v2_duck_release_ms"};
         constexpr const char* advancedNames[] {"Manual Phase", "Delay", "Filter Freq", "Filter Q",
             "Crossover Freq", "Sub-Taper Freq", "Duck Crossover", "Duck Release"};
-        constexpr const char* advancedUnits[] {"°", " ms", " Hz", "", " Hz", " Hz", " Hz", " ms"};
+        const juce::String advancedUnits[] {juce::String::fromUTF8("°"), {}, {}, {}, {}, " Hz", " Hz", " ms"};
         for (size_t i = 0; i < moreDials.size(); ++i)
         {
             moreDials[i] = std::make_unique<Dial>(p.apvts, advancedIds[i], advancedNames[i], advancedUnits[i], false);
@@ -192,7 +197,9 @@ public:
         const auto nearest = std::min_element(scales.begin(), scales.end(), [wanted](float l, float r) {
             return std::abs(l - wanted) < std::abs(r - wanted);
         });
-        scale.setSelectedItemIndex(int(nearest - scales.begin()), juce::dontSendNotification);
+        const int scaleIndex = int(nearest - scales.begin());
+        if (scale.getSelectedItemIndex() != scaleIndex)
+            scale.setSelectedItemIndex(scaleIndex, juce::dontSendNotification);
         const int h = expanded ? advancedHeight : defaultHeight;
         if (getWidth() != logicalWidth || getHeight() != h || renderScale != *nearest)
         {
@@ -205,9 +212,13 @@ public:
     void updateUtilities()
     {
         const auto current = processor.getActiveCompareSlot();
-        a.setToggleState(current == 0, juce::dontSendNotification);
-        b.setToggleState(current == 1, juce::dontSendNotification);
-        preset.setSelectedItemIndex(processor.getCurrentProgram(), juce::dontSendNotification);
+        if (a.getToggleState() != (current == 0))
+            a.setToggleState(current == 0, juce::dontSendNotification);
+        if (b.getToggleState() != (current == 1))
+            b.setToggleState(current == 1, juce::dontSendNotification);
+        const auto program = processor.getCurrentProgram();
+        if (preset.getSelectedItemIndex() != program)
+            preset.setSelectedItemIndex(program, juce::dontSendNotification);
     }
     void display(const kicklock::v2::ScopeFrame& frame)
     {
@@ -216,7 +227,7 @@ public:
         if (advancedAuto.isEnabled() == frame.autoAlignOnceActive)
         {
             advancedAuto.setEnabled(!frame.autoAlignOnceActive);
-            advancedAuto.setButtonText(frame.autoAlignOnceActive ? "Collecting 4 hits…" : "Auto Align Once");
+            advancedAuto.setButtonText(frame.autoAlignOnceActive ? "Collecting 4 hits..." : "Auto Align Once");
         }
     }
     juce::Colour background() const { return look.colours().background; }
@@ -248,7 +259,7 @@ public:
             panel(g, {12, 576, 896, 122}, p, 7);
             g.setColour(p.border);
             g.drawHorizontalLine(653, 27, 893);
-            text(g, "PHASE FILTER", {318, 660, 78, 15}, p.muted, 9.f, juce::Justification::centredLeft, true);
+            text(g, "STAGES", {318, 660, 78, 15}, p.muted, 9.f, juce::Justification::centredLeft, true);
             text(g, "MONITOR", {625, 660, 71, 15}, p.muted, 9.f, juce::Justification::centredLeft, true);
         }
     }
@@ -260,15 +271,15 @@ public:
         rotation.setBounds(644, 25, 252, 19);
         int x = 213;
         for (auto [widget, w] : std::initializer_list<std::pair<juce::Component*, int>>{
-                {&preset, 153}, {&a, 27}, {&b, 27}, {&copy, 45}, {&undo, 51}, {&redo, 51}, {&bypass, 67}, {&theme, 61}, {&scale, 57}})
+                {&preset, 153}, {&a, 27}, {&b, 27}, {&copy, 45}, {&undo, 51}, {&redo, 51}, {&bypass, 67}, {&theme, 61}, {&scale, 75}})
         {
             widget->setBounds(x, 47, w, 20);
-            x += w + 6;
+            x += w + 5;
         }
         scope.setBounds(12, 79, 896, 326);
         telemetry.setBounds(12, 410, 896, 44);
         for (size_t i = 0; i < mainDials.size(); ++i)
-            mainDials[i]->setBounds(28 + int(i) * 141, 465, 106, i == 0 ? 96 : 77);
+            mainDials[i]->setBounds(28 + int(i) * 141, 465, 106, 77);
         for (auto [component, column] : std::initializer_list<std::pair<juce::Component*, int>>{
                 {&optimizeSync, 1}, {&retriggerSync, 2}, {&duckMode, 3}, {&subMono, 4}})
             component->setBounds(43 + column * 141, 544, 76, 19);
@@ -291,7 +302,7 @@ private:
     {
         expanded = on;
         advanced.setVisible(on);
-        advancedToggle.setButtonText(on ? "Manual / Advanced ▴" : "Manual / Advanced ▾");
+        advancedToggle.setButtonText(on ? "Manual / Advanced  ^" : "Manual / Advanced  v");
         refreshPreferences();
     }
     void attachChoice(juce::Component& parent, juce::ComboBox& combo, const char* id, const char* title)
@@ -316,7 +327,7 @@ private:
     juce::Component advanced;
     juce::ComboBox preset, scale, optimizeSync, retriggerSync, duckMode, stages, listen;
     juce::TextButton a {"A"}, b {"B"}, copy {"Copy"}, undo {"Undo"}, redo {"Redo"}, bypass {"Bypass"}, theme {"Dark"},
-        advancedToggle {"Manual / Advanced ▾"}, subMono {"Sub Mono"}, polarity {"Polarity"}, phaseFilter {"Phase Filter"},
+        advancedToggle {"Manual / Advanced  v"}, subMono {"Sub Mono"}, polarity {"Polarity"}, phaseFilter {"Phase Filter"},
         crossover {"Crossover"}, peakGuard {"Peak Guard"}, advancedAuto {"Auto Align Once"};
     std::array<std::unique_ptr<Dial>, 5> mainDials;
     std::array<std::unique_ptr<Dial>, 8> moreDials;

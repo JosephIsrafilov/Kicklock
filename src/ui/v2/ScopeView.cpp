@@ -29,7 +29,7 @@ ScopeView::ScopeView(KickLockAudioProcessor& p, const KickLockV2LookAndFeel& ski
     }
     ghost.setTooltip("Show the unprocessed bass waveform");
     sum.setTooltip("Show Kick + Bass and highlight samples above 0 dBFS");
-    zoom.setTooltip("Extend the vertical scale to ±2.0 (+6 dBFS)");
+    zoom.setTooltip(juce::String::fromUTF8("Extend the vertical scale to ±2.0 (+6 dBFS)"));
     freeze.setTooltip("Hold the scope trace; diagnostics stay live");
     ghost.onClick = [this] { processor.setShowGhost(ghost.getToggleState()); repaint(); };
     sum.onClick = [this] { processor.setShowSum(sum.getToggleState()); repaint(); };
@@ -136,14 +136,17 @@ void ScopeView::paint(juce::Graphics& g)
 
     g.setColour(p.background);
     g.fillRect(plot);
-    for (const float level : {-extent, -extent / 2, 0.f, extent / 2, extent})
+    static const auto zero = juce::String::fromUTF8("−∞");
+    static constexpr std::array zoomedLabels {"+6", "0", "", "0", "+6"};
+    static constexpr std::array normalLabels {"0", "-6", "", "-6", "0"};
+    const auto& labels = zoom.getToggleState() ? zoomedLabels : normalLabels;
+    for (int tick = 0; tick < int(labels.size()); ++tick)
     {
-        const auto screenY = y(level);
-        g.setColour(p.border.interpolatedWith(p.muted, level == 0 ? 0.48f : 0.05f));
+        const auto screenY = y(extent * (1.f - 0.5f * static_cast<float>(tick)));
+        g.setColour(p.border.interpolatedWith(p.muted, tick == 2 ? 0.48f : 0.05f));
         g.drawHorizontalLine(juce::roundToInt(screenY), plot.getX(), plot.getRight());
-        const float db = juce::Decibels::gainToDecibels(std::abs(level));
-        const auto name = level == 0 ? juce::String("−∞") : (db > 0 ? "+" : "") + juce::String(db, 0);
-        text(g, name, {8, juce::roundToInt(screenY) - 7, 38, 14}, p.muted, 10.f, juce::Justification::centredRight);
+        const auto& label = tick == 2 ? zero : juce::String(labels[static_cast<size_t>(tick)]);
+        text(g, label, {8, juce::roundToInt(screenY) - 7, 38, 14}, p.muted, 10.f, juce::Justification::centredRight);
     }
     for (int ms = -10; ms <= 100; ms += 10)
     {

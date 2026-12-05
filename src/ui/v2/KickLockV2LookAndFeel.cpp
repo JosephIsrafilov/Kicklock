@@ -66,6 +66,17 @@ void KickLockV2LookAndFeel::setLight(bool light)
 juce::Font KickLockV2LookAndFeel::getTextButtonFont(juce::TextButton&, int) { return font(11.5f, true); }
 juce::Font KickLockV2LookAndFeel::getComboBoxFont(juce::ComboBox&) { return font(11.5f, true); }
 
+void KickLockV2LookAndFeel::positionComboBoxText(juce::ComboBox& box, juce::Label& label)
+{
+    juce::LookAndFeel_V4::positionComboBoxText(box, label);
+    if (box.getName() == "UI Scale")
+    {
+        // Keep the JUCE chevron at the right and reserve the rest for "175%".
+        label.setBounds(1, 1, box.getWidth() - 28, box.getHeight() - 2);
+        label.setBorderSize({1, 3, 1, 1});
+    }
+}
+
 void KickLockV2LookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& button, const juce::Colour&,
                                                 bool hover, bool down)
 {
