@@ -44,7 +44,22 @@ juce_add_plugin(KickLock
 
 target_sources(KickLock
     PRIVATE
+        src/dsp/v2/ZeroLatencyPartitionedConvolver.cpp
+        src/dsp/v2/LinearPhaseHilbertFIR.cpp
+        src/dsp/v2/EllipticHilbertIIR.cpp
+        src/dsp/v2/SubTaperAllPass.cpp
+        src/dsp/v2/DualBranchCrossfader.cpp
+        src/dsp/v2/KickOnsetDetector.cpp
+        src/dsp/v2/AnalyticPhaseEstimator.cpp
+        src/dsp/v2/PhaseAlignmentEngine.cpp
+        src/dsp/v2/ClicklessBypass.cpp
+        src/dsp/v2/KickShapedDucker.cpp
+        src/dsp/v2/SubMonoProcessor.cpp
+        src/dsp/v2/PeakMonitorAndGuard.cpp
+        src/dsp/v2/FactoryPresets.cpp
+        src/dsp/v2/ProcessorChain.cpp
         src/PluginProcessor.cpp
+        src/PluginProcessorV2.cpp
         src/PluginEditor.cpp
         src/ui/DynamicWorkspace.cpp
         src/ui/DynamicStateInspector.cpp

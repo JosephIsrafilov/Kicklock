@@ -16,6 +16,17 @@ public:
     // Call on the processing thread or when it is stopped. Capacity is fixed by prepare().
     void replaceKernel(int slot, std::span<const float> impulse) noexcept;
     static constexpr int basisSize = 11;
+    static constexpr int fftSize = 2 * partitionSize;
+    using Complex = std::complex<float>;
+    using Spectrum = std::array<Complex, fftSize>;
+    using Block = std::array<float, partitionSize>;
+    struct Basis
+    {
+        std::array<Block, basisSize> taps {};
+        std::array<std::vector<Spectrum>, basisSize> partitions;
+    };
+    void swapBasis(Basis& replacement) noexcept;
+    void blendKernels(int destination, int source, float amount) noexcept;
     void prepareBasis(int index, std::span<const float> impulse);
     using BasisWeights = std::array<float, basisSize>;
     void setBasisWeights(int slot, const BasisWeights& weights) noexcept;
@@ -24,11 +35,6 @@ public:
     int getLatencySamples() const noexcept { return 0; }
 
 private:
-    static constexpr int fftSize = 2 * partitionSize;
-    using Complex = std::complex<float>;
-    using Spectrum = std::array<Complex, fftSize>;
-    using Block = std::array<float, partitionSize>;
-
     struct Channel
     {
         std::vector<Spectrum> history;
@@ -49,8 +55,7 @@ private:
     std::array<Channel, 2> channels;
     std::array<Block, 2> directTaps {};
     std::array<std::vector<Spectrum>, 2> partitions;
-    std::array<Block, basisSize> basisTaps {};
-    std::array<std::vector<Spectrum>, basisSize> basisPartitions;
+    Basis basis;
     Spectrum scratch {};
     Spectrum kernelInput {};
     std::array<Complex, fftSize / 2> roots {};

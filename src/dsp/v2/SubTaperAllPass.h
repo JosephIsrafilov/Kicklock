@@ -12,6 +12,9 @@ public:
     void reset() noexcept;
     // Non-RT configuration. Rebuilds the basis and clears convolution history.
     void setTaperRange(double f1, double f2);
+    using Basis = ZeroLatencyPartitionedConvolver::Basis;
+    static Basis buildBasis(double rate, double f1, double f2, int maximumLatency);
+    void transitionToBasis(Basis& basis) noexcept;
     // RT-safe, serialized with process().
     void setPhase(double radians) noexcept;
     void process(const float* const* input, float* const* output, int frames) noexcept;
@@ -21,7 +24,6 @@ private:
     using Weights = ZeroLatencyPartitionedConvolver::BasisWeights;
     static Weights weightsFor(double radians) noexcept;
     ZeroLatencyPartitionedConvolver convolution;
-    std::array<Weights, 2> weights {};
     double target = 0;
     double rate = 48000;
     int channels = 0;

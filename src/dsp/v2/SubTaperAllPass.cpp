@@ -78,11 +78,29 @@ void SubTaperAllPassFIR::setTaperRange(double f1, double f2)
             kernel[k + latency] = window[k + latency] * time[(k + size) % size].real();
         convolution.prepareBasis(basis, kernel);
     }
-    weights[0] = weights[1] = weightsFor(target);
-    convolution.setBasisWeights(0, weights[0]);
-    convolution.setBasisWeights(1, weights[1]);
+    convolution.setBasisWeights(0, weightsFor(target));
+    convolution.setBasisWeights(1, weightsFor(target));
     active = 0;
     position = length;
+}
+
+SubTaperAllPassFIR::Basis SubTaperAllPassFIR::buildBasis(double rate, double f1, double f2, int maximumLatency)
+{
+    SubTaperAllPassFIR builder;
+    builder.prepare(rate, 1, 0, f1, f2, maximumLatency);
+    Basis result;
+    builder.convolution.swapBasis(result);
+    return result;
+}
+
+void SubTaperAllPassFIR::transitionToBasis(Basis& basis) noexcept
+{
+    if (position < length)
+        convolution.blendKernels(active, 1 - active,
+            static_cast<float>(detail::raisedCosine(static_cast<double>(position) / length)));
+    convolution.swapBasis(basis);
+    convolution.setBasisWeights(1 - active, weightsFor(target));
+    position = 0;
 }
 
 SubTaperAllPassFIR::Weights SubTaperAllPassFIR::weightsFor(double radians) noexcept
@@ -110,14 +128,9 @@ void SubTaperAllPassFIR::setPhase(double radians) noexcept
     target = radians;
     const int reserve = 1 - active;
     if (position < length)
-    {
-        const float alpha = static_cast<float>(detail::raisedCosine(static_cast<double>(position) / length));
-        for (std::size_t k = 0; k < weights[active].size(); ++k)
-            weights[active][k] = std::lerp(weights[active][k], weights[reserve][k], alpha);
-        convolution.setBasisWeights(active, weights[active]);
-    }
-    weights[reserve] = weightsFor(radians);
-    convolution.setBasisWeights(reserve, weights[reserve]);
+        convolution.blendKernels(active, reserve,
+            static_cast<float>(detail::raisedCosine(static_cast<double>(position) / length)));
+    convolution.setBasisWeights(reserve, weightsFor(radians));
     position = 0;
 }
 

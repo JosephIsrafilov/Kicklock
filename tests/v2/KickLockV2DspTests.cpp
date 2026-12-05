@@ -5,6 +5,12 @@
 #include "PhaseAlignmentEngine.h"
 #include "DspMath.h"
 #include <chrono>
+#include <thread>
+#include "PluginProcessor.h"
+#include "KickShapedDucker.h"
+#include "SubMonoProcessor.h"
+#include "PeakMonitorAndGuard.h"
+#include "TripleBuffer.h"
 
 #include <algorithm>
 #include <array>
@@ -1326,10 +1332,304 @@ void testSawHarmonicAndStereo()
 }
 
 
+void testPostChain()
+{
+    using namespace kicklock::v2;
+    KickShapedDucker ducker;
+    ducker.prepare(fs, 1);
+    float bass = 0.314159f;
+    ducker.process(&bass, 1, 1.0f);
+    check(bass == 0.314159f, "ducker Off is bit transparent");
+    ducker.setParameters(KickShapedDucker::DuckMode::Full, 0.75, 140, 90);
+    for (int n = 0; n < 1000; ++n)
+    {
+        bass = 1;
+        ducker.process(&bass, 1, 1);
+    }
+    const double fullGain = bass;
+    for (int n = 0; n < 4320; ++n)
+    {
+        bass = 1;
+        ducker.process(&bass, 1, 0);
+    }
+    check(fullGain < 0.26 && bass > 0.99, "ducker attacks and releases to within 1% in 90 ms");
+    const double releasedGain = bass;
+
+    const auto lowOnly = [&](double hz)
+    {
+        ducker.prepare(fs, 1);
+        ducker.setParameters(KickShapedDucker::DuckMode::LowOnly, 0.8, 140, 90);
+        double energy = 0, reference = 0;
+        for (int n = 0; n < 9600; ++n)
+        {
+            bass = static_cast<float>(std::sin(2 * pi * hz * n / fs));
+            const double dry = bass;
+            ducker.process(&bass, 1, 1);
+            if (n >= 4800)
+            {
+                energy += bass * bass;
+                reference += dry * dry;
+            }
+        }
+        return 10 * std::log10(energy / reference);
+    };
+    const auto low = lowOnly(50);
+    const auto high = lowOnly(1000);
+    ducker.setParameters(KickShapedDucker::DuckMode::LowOnly, 0, 140, 90);
+    bass = 0.314159f;
+    ducker.process(&bass, 1, 1);
+    check(bass == 0.314159f && ducker.getDuckGain() == 1, "ducker zero depth bypasses crossover");
+    check(low < -10 && std::abs(high) < 0.02, "LR4 ducker reduces only low band");
+
+    SubMonoProcessor mono;
+    double maxMidError = 0;
+    const auto sideGain = [&](double hz)
+    {
+        mono.prepare(fs);
+        mono.setParameters(true, 100);
+        double sideEnergy = 0, reference = 0;
+        for (int n = 0; n < 9600; ++n)
+        {
+            const auto side = static_cast<float>(0.5 * std::sin(2 * pi * hz * n / fs));
+            float stereo[] {0.25f + side, 0.25f - side};
+            const double originalMid = (double(stereo[0]) + stereo[1]) * 0.5;
+            mono.process(stereo, 2);
+            maxMidError = std::max(maxMidError, std::abs((double(stereo[0]) + stereo[1]) * 0.5 - originalMid));
+            if (n >= 4800)
+            {
+                const double filtered = (double(stereo[0]) - stereo[1]) * 0.5;
+                reference += side * side;
+                sideEnergy += filtered * filtered;
+            }
+        }
+        return 10 * std::log10(sideEnergy / reference);
+    };
+    const auto side50 = sideGain(50);
+    const auto side500 = sideGain(500);
+    check(side50 < -20 && std::abs(side500) < 0.01 && maxMidError < 1e-7,
+          "SubMono attenuates low Side, preserves high Side and Mid");
+    mono.prepare(fs);
+    float stereo[] {0.12345f, -0.2468f};
+    mono.process(stereo, 2);
+    check(stereo[0] == 0.12345f && stereo[1] == -0.2468f, "SubMono Off is bit transparent");
+
+    PeakMonitorAndGuard guard;
+    guard.prepare(fs);
+    const float dry = 0.8f;
+    bass = 0.8f;
+    guard.process(&bass, &dry, 1, 0.5f, true);
+    const double guarded = db(std::abs(bass + 0.5f));
+    check(guard.overZeroDb() && std::abs(guard.sumPeakDb() - db(1.3)) < 1e-5 && guarded <= -0.29999,
+          "PeakGuard detects overs and limits even the first sample");
+    guard.prepare(fs);
+    bass = 0.12f;
+    guard.process(&bass, &dry, 1, 0.1f, true);
+    check(bass == 0.12f, "PeakGuard leaves quiet sums untouched");
+
+    ClicklessBypass bypass;
+    bypass.prepare(fs);
+    std::vector<float> click(48000);
+    for (std::size_t n = 0; n < click.size(); ++n)
+    {
+        if (n == 23712)
+            bypass.setBypassed(true);
+        const float aligned = static_cast<float>(std::sin(2 * pi * 55 * n / fs));
+        click[n] = ClicklessBypass::process(-aligned, aligned, bypass.nextMix());
+        if (n >= 24192)
+            check(click[n] == aligned, "bypass preserves aligned dry samples");
+    }
+    const auto clickLevel = highBandDbfs(click);
+    check(clickLevel < -52, "bypass spectral click threshold");
+    std::cout << "M3 ducker full_gain=" << fullGain << " released_gain=" << releasedGain
+              << " low_only_50_dB=" << low << " low_only_1k_dB=" << high
+              << " SubMono_50_dB=" << side50 << " SubMono_500_dB=" << side500
+              << " Mid_error=" << maxMidError << " PeakGuard_dBFS=" << guarded
+              << " bypass_HF_dBFS=" << clickLevel << '\n';
+}
+
+void testTripleBuffer()
+{
+    using namespace kicklock::v2;
+    TripleBuffer<ScopeFrame> triple;
+    constexpr std::uint64_t count = 12000;
+    std::jthread writer([&]
+    {
+        ScopeFrame frame {};
+        for (std::uint64_t seq = 1; seq <= count; ++seq)
+        {
+            frame.frameSeq = seq;
+            frame.kick.fill(static_cast<float>(seq));
+            frame.bassPre.fill(static_cast<float>(seq + 1));
+            frame.bassPost.fill(static_cast<float>(seq + 2));
+            frame.sum.fill(static_cast<float>(seq + 3));
+            frame.duckGain.fill(static_cast<float>(seq + 4));
+            triple.publish(frame);
+        }
+    });
+    ScopeFrame frame {};
+    std::uint64_t last = 0;
+    int torn = 0, readCount = 0;
+    while (last != count)
+    {
+        if (!triple.read(frame))
+        {
+            std::this_thread::yield();
+            continue;
+        }
+        const float seq = static_cast<float>(frame.frameSeq);
+        torn += frame.frameSeq <= last;
+        for (std::size_t i = 0; i < frame.kick.size(); ++i)
+            torn += frame.kick[i] != seq || frame.bassPre[i] != seq + 1 || frame.bassPost[i] != seq + 2
+                 || frame.sum[i] != seq + 3 || frame.duckGain[i] != seq + 4;
+        last = frame.frameSeq;
+        ++readCount;
+    }
+    check(torn == 0 && readCount > 0, "triple buffer delivers complete monotone snapshots");
+    std::cout << "M3 TripleBuffer written=" << count << " read=" << readCount << " torn=" << torn << '\n';
+}
+
+void testProcessorIntegration()
+{
+    KickLockAudioProcessor processor;
+    auto& state = processor.apvts;
+    const auto set = [&](const char* id, float value)
+    {
+        auto* parameter = state.getParameter(id);
+        parameter->setValueNotifyingHost(parameter->convertTo0to1(value));
+    };
+    const auto get = [&](const char* id) { return state.getRawParameterValue(id)->load(); };
+
+    auto xml = juce::parseXML(R"(<PARAMETERS compareActiveSlot="0" compareSlot0DelayMs="2.75"
+        compareSlot1DelayMs="-1.5"><PARAM id="delay_ms" value="2.75"/>
+        <PARAM id="polarity_invert" value="1"/><PARAM id="allpass_freq" value="87"/>
+        <PARAM id="correction_mode" value="0"/></PARAMETERS>)");
+    juce::MemoryBlock bytes;
+    juce::AudioProcessor::copyXmlToBinary(*xml, bytes);
+    processor.setStateInformation(bytes.getData(), int(bytes.getSize()));
+    const bool migrated = get("v2_align_mode") == 2 && get("v2_duck_mode") == 0
+        && get("v2_sub_mono_enable") == 0 && std::abs(get("delay_ms") - 2.75f) < 1e-5f
+        && get("polarity_invert") == 1 && std::abs(get("allpass_freq") - 87) < 1e-4f;
+    check(migrated, "legacy XML migrates to Static without losing manual overrides");
+
+    set("v2_manual_phase_deg", 50);
+    processor.selectCompareSlot(1);
+    set("v2_manual_phase_deg", -25);
+    processor.selectCompareSlot(0);
+    check(get("v2_manual_phase_deg") == 50, "A/B restores v2 automation");
+    processor.setUiScale(1.3f);
+    processor.setLightTheme(true);
+    processor.setShowSum(true);
+    processor.getStateInformation(bytes);
+    auto version2 = juce::AudioProcessor::getXmlFromBinary(bytes.getData(), int(bytes.getSize()));
+    check(version2 != nullptr && version2->getIntAttribute("stateVersion") == 2, "v2 XML version");
+    set("v2_manual_phase_deg", 0);
+    processor.setStateInformation(bytes.getData(), int(bytes.getSize()));
+    check(get("v2_manual_phase_deg") == 50 && processor.getLightTheme() && processor.getShowSum()
+        && std::abs(processor.getUiScale() - 1.3f) < 1e-6f, "v2 state round trip");
+    processor.selectCompareSlot(1);
+    check(get("v2_manual_phase_deg") == -25, "v2 A/B XML round trip");
+
+    processor.getUndoManager().clearUndoHistory();
+    const float previous = get("v2_manual_phase_deg");
+    processor.getUndoManager().beginNewTransaction("test phase");
+    set("v2_manual_phase_deg", 15);
+    check(processor.undo() && get("v2_manual_phase_deg") == previous, "APVTS Undo");
+    check(processor.redo() && get("v2_manual_phase_deg") == 15, "APVTS Redo");
+
+    const std::array names {"EDM Tight", "Psytrance Rolling", "Trap 808 Glide", "Techno Rumble",
+                            "Live Zero-Latency", "Neutral"};
+    check(processor.getNumPrograms() == 6, "six factory programs");
+    for (int i = 0; i != 6; ++i)
+    {
+        processor.setCurrentProgram(i);
+        check(processor.getCurrentProgram() == i && processor.getProgramName(i) == names[i], "factory preset selection");
+        if (i == 2)
+            check(get("v2_align_mode") == 0, "Trap preset is Per-Hit");
+        if (i == 4)
+            check(get("v2_latency_mode") == 2, "Live preset has zero PDC");
+    }
+    check(processor.getBypassParameter() == state.getParameter("v2_bypass"), "host bypass parameter");
+
+    set("v2_latency_mode", 0);
+    processor.setRateAndBufferSizeDetails(fs, 1024);
+    processor.prepareToPlay(fs, 1024);
+    std::size_t allocations = 0;
+    int nonFinite = 0;
+    std::array<int, 3> pdc {};
+    juce::MidiBuffer midi;
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        set("v2_latency_mode", static_cast<float>(mode));
+        set("v2_duck_mode", 2);
+        set("v2_duck_amount", 30);
+        set("v2_sub_mono_enable", 1);
+        set("v2_peak_guard", 1);
+        int sample = 0;
+        for (int size : blocks)
+        {
+            juce::AudioBuffer<float> block(4, size);
+            for (int repeat = 0; repeat < 12; ++repeat)
+            {
+                for (int i = 0; i < size; ++i, ++sample)
+                {
+                    const float x = static_cast<float>(0.4 * std::sin(2 * pi * 60 * sample / fs));
+                    block.setSample(0, i, x);
+                    block.setSample(1, i, -x * 0.6f);
+                    const float kick = (sample % 6000 < 800) ? x : 0;
+                    block.setSample(2, i, kick);
+                    block.setSample(3, i, kick);
+                }
+                {
+                    AllocationGuard guard(allocations);
+                    processor.processBlock(block, midi);
+                }
+                for (int i = 0; i < size; ++i)
+                    nonFinite += !std::isfinite(block.getSample(0, i)) + !std::isfinite(block.getSample(1, i));
+            }
+        }
+        processor.syncV2HostLatency();
+        pdc[mode] = processor.getLatencySamples();
+    }
+    check(pdc == std::array{4608, 2048, 0}, "processor reports exact Studio/Short/Live PDC");
+    check(allocations == 0 && nonFinite == 0, "processor callback allocates nothing and remains finite");
+    kicklock::v2::ScopeFrame scope {};
+    check(processor.readScopeFrame(scope) && scope.frameSeq != 0, "processor publishes real scope frames");
+    check(std::any_of(scope.clashMap.begin(), scope.clashMap.end(), [](const auto& hit) { return hit.seq > 0; }),
+          "scope snapshots include hit history");
+    std::cout << "M3 Processor pdc=" << pdc[0] << '/' << pdc[1] << '/' << pdc[2]
+              << " allocations=" << allocations << " nonfinite=" << nonFinite
+              << " legacyMigration=" << migrated << " scopeSeq=" << scope.frameSeq << '\n';
+    processor.applyFactoryPreset(5);
+    for (int mode = 0; mode < 3; ++mode)
+    {
+        set("v2_latency_mode", static_cast<float>(mode));
+        set("v2_bypass", 1);
+        processor.prepareToPlay(fs, 1024);
+        juce::AudioBuffer<float> impulse(4, 1024);
+        int found = -1;
+        for (int offset = 0; offset < 6144; offset += impulse.getNumSamples())
+        {
+            impulse.clear();
+            if (offset == 0)
+                impulse.setSample(0, 0, 0.5f);
+            processor.processBlockBypassed(impulse, midi);
+            for (int n = 0; n < impulse.getNumSamples(); ++n)
+                if (impulse.getSample(0, n) != 0)
+                {
+                    check(found < 0 && impulse.getSample(0, n) == 0.5f, "host bypass impulse is bit-transparent");
+                    found = offset + n;
+                }
+        }
+        check(found == pdc[mode], "host bypass audio matches the exact PDC in every latency mode");
+    }
+    processor.releaseResources();
+}
+
 }
 
 int main()
 {
+    const juce::ScopedJuceInitialiser_GUI initialiseJuce;
     std::cout << std::fixed << std::setprecision(9);
     testConvolver();
     testFir();
@@ -1342,5 +1642,8 @@ int main()
     testOptimizeAndEdm();
     testEngineTimingAndRealtime();
     testSawHarmonicAndStereo();
+    testPostChain();
+    testTripleBuffer();
+    testProcessorIntegration();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -48,12 +48,32 @@ void ZeroLatencyPartitionedConvolver::replaceKernel(int slot, std::span<const fl
         renderTail(channels[channel], slot);
 }
 
+void ZeroLatencyPartitionedConvolver::swapBasis(Basis& replacement) noexcept
+{
+    basis.taps.swap(replacement.taps);
+    basis.partitions.swap(replacement.partitions);
+}
+
+void ZeroLatencyPartitionedConvolver::blendKernels(int destination, int source, float amount) noexcept
+{
+    for (int i = 0; i < partitionSize; ++i)
+        directTaps[destination][i] = std::lerp(directTaps[destination][i], directTaps[source][i], amount);
+    for (std::size_t p = 0; p < partitions[destination].size(); ++p)
+        for (int bin = 0; bin <= partitionSize; ++bin)
+        {
+            auto& value = partitions[destination][p][bin];
+            value += amount * (partitions[source][p][bin] - value);
+        }
+    for (int channel = 0; channel < channelCount; ++channel)
+        channels[channel].dirty[destination] = true;
+}
+
 void ZeroLatencyPartitionedConvolver::prepareBasis(int index, std::span<const float> impulse)
 {
     // Slot zero is temporary storage during non-RT basis preparation.
     loadKernel(0, impulse, true);
-    basisTaps[index] = directTaps[0];
-    basisPartitions[index] = partitions[0];
+    this->basis.taps[index] = directTaps[0];
+    this->basis.partitions[index] = partitions[0];
 }
 
 void ZeroLatencyPartitionedConvolver::setBasisWeights(int slot, const BasisWeights& weights) noexcept
@@ -66,10 +86,10 @@ void ZeroLatencyPartitionedConvolver::setBasisWeights(int slot, const BasisWeigh
     {
         const float weight = weights[basis];
         for (int tap = 0; tap < partitionSize; ++tap)
-            taps[tap] += weight * basisTaps[basis][tap];
+            taps[tap] += weight * this->basis.taps[basis][tap];
         for (std::size_t partition = 0; partition < spectra.size(); ++partition)
             for (int bin = 0; bin <= partitionSize; ++bin)
-                spectra[partition][bin] += weight * basisPartitions[basis][partition][bin];
+                spectra[partition][bin] += weight * this->basis.partitions[basis][partition][bin];
     }
     // Recompute the already buffered overlap on the next process call.
     for (int channel = 0; channel < channelCount; ++channel)

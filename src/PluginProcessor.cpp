@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "dsp/v2/ProcessorChain.h"
 #include "PluginEditor.h"
 #include "dsp/FrequencyDomainPhaseRefiner.h"
 #include "dsp/HitConsensus.h"
@@ -807,7 +808,9 @@ KickLockAudioProcessor::KickLockAudioProcessor()
               .withInput("Sidechain Input", juce::AudioChannelSet::stereo(),
                          true)
               .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts(*this, nullptr, "PARAMETERS", createParameterLayout()) {
+      apvts(*this, &parameterUndo, "PARAMETERS", createParameterLayout()) {
+  v2Chain = std::make_unique<kicklock::v2::ProcessorChain>(*this);
+  v2Chain->bind(apvts);
   delayMsParam = apvts.getRawParameterValue("delay_ms");
   delayMsLegacyParam = apvts.getRawParameterValue("delayMs");
   delayInterpParam = apvts.getRawParameterValue("delayInterp");
@@ -840,6 +843,7 @@ KickLockAudioProcessor::KickLockAudioProcessor()
 }
 
 KickLockAudioProcessor::~KickLockAudioProcessor() {
+  v2Chain->stop();
   stopTimer();
   {
     const std::lock_guard<std::mutex> lock (mapTimerCallbackMutex);
@@ -1128,6 +1132,7 @@ KickLockAudioProcessor::createParameterLayout() {
       juce::AudioParameterFloatAttributes().withStringFromValueFunction(
           wholeHzText)));
 
+  kicklock::v2::addParameters(layout);
   return layout;
 }
 
@@ -1143,7 +1148,7 @@ void KickLockAudioProcessor::prepareToPlay(double sampleRate,
 
   multibandCore.prepare(sampleRate, samplesPerBlock, numChannels, 20.0f);
   const auto maxDelaySamples = multibandCore.reportLatencySamples();
-  setLatencySamples(maxDelaySamples);
+
 
   if (autoAlignEngine != nullptr)
     autoAlignEngine->prepare(sampleRate);
@@ -1378,9 +1383,10 @@ void KickLockAudioProcessor::prepareToPlay(double sampleRate,
   const auto state = analyzeState.load(std::memory_order_acquire);
   if (!analyzeStateIsBusy(state))
     analyzeState.store(AnalyzeState::Idle, std::memory_order_release);
+  v2Chain->prepare(sampleRate, numChannels);
 }
 
-void KickLockAudioProcessor::releaseResources() {}
+void KickLockAudioProcessor::releaseResources() { v2Chain->stop(); }
 
 bool KickLockAudioProcessor::isSidechainBusActive(
     const juce::AudioBuffer<float> &sidechainBuffer) const noexcept {
@@ -1605,7 +1611,7 @@ void KickLockAudioProcessor::pushMetersScopeAndTransientState(
   }
 }
 
-void KickLockAudioProcessor::processBlockBypassed(
+void KickLockAudioProcessor::processLegacyBlockBypassed(
     juce::AudioBuffer<float> &buffer, juce::MidiBuffer &) {
   juce::ScopedNoDenormals noDenormals;
   serviceLearnAudioCommands();
@@ -1794,7 +1800,7 @@ bool KickLockAudioProcessor::isBassProcessingNeutral() const noexcept {
          !getEffectivePolarityInvert() && !getEffectivePhaseFilterEnabled();
 }
 
-void KickLockAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
+void KickLockAudioProcessor::processLegacyBlock(juce::AudioBuffer<float> &buffer,
                                            juce::MidiBuffer &) {
   juce::ScopedNoDenormals noDenormals;
   serviceLearnAudioCommands();
@@ -2189,34 +2195,34 @@ bool KickLockAudioProcessor::isMidiEffect() const { return false; }
 
 double KickLockAudioProcessor::getTailLengthSeconds() const { return 0.0; }
 
-int KickLockAudioProcessor::getNumPrograms() { return 4; }
+int KickLockAudioProcessor::getNumPrograms() { return static_cast<int>(kicklock::v2::factoryPresets.size()); }
 
 int KickLockAudioProcessor::getCurrentProgram() { return currentProgramIndex; }
 
-void KickLockAudioProcessor::setCurrentProgram(int index) {
-  currentProgramIndex = juce::jlimit(0, getNumPrograms() - 1, index);
-  const auto preset = makeFactoryPresetSnapshot(currentProgramIndex);
-  restoreParameterSnapshot(preset);
+void KickLockAudioProcessor::setCurrentProgram(int index) { applyFactoryPreset(index); }
 
+void KickLockAudioProcessor::applyFactoryPreset(int index)
+{
+  if (!juce::isPositiveAndBelow(index, getNumPrograms()))
+    return;
+  currentProgramIndex = index;
+  ParameterSnapshot snapshot;
+  snapshot.v2Values = kicklock::v2::factoryPresets[static_cast<std::size_t>(index)].values;
+  apvts.copyState();
+  parameterUndo.beginNewTransaction("Factory preset");
+  restoreParameterSnapshot(snapshot);
+  apvts.copyState();
+  parameterUndo.beginNewTransaction();
   initialiseCompareSlotsIfNeeded();
-  compareSlots[(size_t)activeCompareSlot.load(std::memory_order_acquire)] =
-      preset;
+  compareSlots[static_cast<std::size_t>(getActiveCompareSlot())] = snapshot;
   writeCompareSlotsToState();
 }
 
-const juce::String KickLockAudioProcessor::getProgramName(int index) {
-  switch (index) {
-  case 0:
-    return "Tight EDM";
-  case 1:
-    return "Deep House Sub";
-  case 2:
-    return "Trap 808";
-  case 3:
-    return "Neutral";
-  default:
-    return {};
-  }
+const juce::String KickLockAudioProcessor::getProgramName(int index)
+{
+  return juce::isPositiveAndBelow(index, getNumPrograms())
+      ? juce::String(kicklock::v2::factoryPresets[static_cast<std::size_t>(index)].name)
+      : juce::String{};
 }
 
 void KickLockAudioProcessor::changeProgramName(
@@ -2265,6 +2271,8 @@ KickLockAudioProcessor::captureCurrentParameterSnapshot() const {
                                      ? juce::jlimit (0, 1, (int) std::lround (correctionModeParam->load()))
                                      : 0;
   snapshot.dynamicStrength = dynamicStrengthParam ? dynamicStrengthParam->load() : 1.0f;
+  for (std::size_t i = 0; i < snapshot.v2Values.size(); ++i)
+    snapshot.v2Values[i] = readParameterValue(kicklock::v2::parameterIds[i], kicklock::v2::parameterDefaults[i]);
   return snapshot;
 }
 
@@ -2287,6 +2295,8 @@ void KickLockAudioProcessor::restoreParameterSnapshot(
   setParameterValueWithGesture("pitch_track", snapshot.pitchTrack ? 1.0f : 0.0f);
   setParameterValueWithGesture("correction_mode", (float) snapshot.correctionModeIndex);
   setParameterValueWithGesture("dynamic_strength", snapshot.dynamicStrength);
+  for (std::size_t i = 0; i < snapshot.v2Values.size(); ++i)
+    setParameterValueWithGesture(kicklock::v2::parameterIds[i], snapshot.v2Values[i]);
 }
 
 RuntimeBaseSettings KickLockAudioProcessor::readCurrentRuntimeBaseSettings(
@@ -2384,6 +2394,9 @@ void KickLockAudioProcessor::loadCompareSlotsFromState() {
                                              snapshot.correctionModeIndex));
     snapshot.dynamicStrength = (float) apvts.state.getProperty(
         juce::Identifier(prefix + "DynamicStrength"), snapshot.dynamicStrength);
+    for (std::size_t i = 0; i < snapshot.v2Values.size(); ++i)
+      snapshot.v2Values[i] = (float)apvts.state.getProperty(
+          juce::Identifier(prefix + "_" + kicklock::v2::parameterIds[i]), snapshot.v2Values[i]);
     return snapshot;
   };
 
@@ -2432,6 +2445,9 @@ void KickLockAudioProcessor::writeCompareSlotsToState() {
                             snapshot.correctionModeIndex, nullptr);
     apvts.state.setProperty(juce::Identifier(prefix + "DynamicStrength"),
                             snapshot.dynamicStrength, nullptr);
+    for (std::size_t i = 0; i < snapshot.v2Values.size(); ++i)
+      apvts.state.setProperty(juce::Identifier(prefix + "_" + kicklock::v2::parameterIds[i]),
+                              snapshot.v2Values[i], nullptr);
   }
 }
 
@@ -2444,8 +2460,12 @@ void KickLockAudioProcessor::selectCompareSlot(int slotIndex) {
     return;
 
   compareSlots[(size_t)current] = captureCurrentParameterSnapshot();
+  apvts.copyState();
+  parameterUndo.beginNewTransaction("Compare slot");
   activeCompareSlot.store(target, std::memory_order_release);
   restoreParameterSnapshot(compareSlots[(size_t)target]);
+  apvts.copyState();
+  parameterUndo.beginNewTransaction();
   writeCompareSlotsToState();
 }
 
@@ -2466,6 +2486,12 @@ void KickLockAudioProcessor::getStateInformation(juce::MemoryBlock &destData) {
   writeCompareSlotsToState();
 
   auto state = apvts.copyState();
+  state.setProperty("stateVersion", 2, nullptr);
+  state.setProperty("uiTheme", getLightTheme() ? "light" : "dark", nullptr);
+  state.setProperty("uiScale", getUiScale(), nullptr);
+  state.setProperty("negativeVZoom", getNegativeVZoom(), nullptr);
+  state.setProperty("showGhost", getShowGhost(), nullptr);
+  state.setProperty("showSum", getShowSum(), nullptr);
   for (int i = state.getNumChildren() - 1; i >= 0; --i)
   {
     const auto child = state.getChild(i);
@@ -2587,6 +2613,25 @@ void KickLockAudioProcessor::setStateInformation(const void *data,
     if (!hasDynamicStrength)
       setParameterStateValue("dynamic_strength", 1.0f);
 
+    const bool version2 = (int)restoredState.getProperty("stateVersion", 0) == 2;
+    auto defaults = kicklock::v2::parameterDefaults;
+    if (!version2)
+    {
+      defaults[kicklock::v2::Align] = 2;
+      for (int slot = 0; slot < 2; ++slot)
+        for (std::size_t i = 0; i < defaults.size(); ++i)
+          restoredState.setProperty("compareSlot" + juce::String(slot) + "_" + kicklock::v2::parameterIds[i],
+                                    defaults[i], nullptr);
+    }
+    for (std::size_t i = 0; i < defaults.size(); ++i)
+      if (!version2 || !hasParameterState(kicklock::v2::parameterIds[i]))
+        setParameterStateValue(kicklock::v2::parameterIds[i], defaults[i]);
+
+    setLightTheme(restoredState.getProperty("uiTheme").toString() == "light");
+    setUiScale((float)restoredState.getProperty("uiScale", 1.0f));
+    setNegativeVZoom((bool)restoredState.getProperty("negativeVZoom", false));
+    setShowGhost((bool)restoredState.getProperty("showGhost", true));
+    setShowSum((bool)restoredState.getProperty("showSum", false));
     apvts.replaceState(restoredState);
 
     // APVTS can skip a discrete parameter setter when its denormalised value
@@ -2594,7 +2639,9 @@ void KickLockAudioProcessor::setStateInformation(const void *data,
     // the VST3 parameter cache before applying the stored value.
     for (const auto* id : { "crossover_enable", "polarity_invert",
                             "allpass_enable", "pitch_track", "correction_mode", "polarityInvert",
-                            "phaseFilterEnabled" }) {
+                            "phaseFilterEnabled", "v2_align_mode", "v2_latency_mode", "v2_rotation_mode",
+                            "v2_optimize_at_sync", "v2_retrigger_sync", "v2_duck_mode",
+                            "v2_sub_mono_enable", "v2_peak_guard", "v2_listen_mode", "v2_bypass" }) {
       if (hasParameterState(id)) {
         if (auto* parameter = apvts.getParameter(id)) {
           const float value = (float)getParameterStateValue(id);
@@ -2605,6 +2652,8 @@ void KickLockAudioProcessor::setStateInformation(const void *data,
       }
     }
 
+    apvts.copyState();
+    parameterUndo.clearUndoHistory();
     markRestoredParameterSources(
         hasDelayMs || hasLegacyDelayMs, hasLegacyDelayMs,
         hasPolarityInvert || hasLegacyPolarityInvert, hasLegacyPolarityInvert,

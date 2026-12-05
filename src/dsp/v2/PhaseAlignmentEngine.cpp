@@ -18,7 +18,7 @@ int PhaseAlignmentEngine::samples(double ms) const noexcept
     return static_cast<int>(std::lround(rate * ms / 1000));
 }
 
-void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode latencyMode)
+void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode latencyMode, double taperHz)
 {
     rate = finiteOr(sampleRate, 48000);
     if (rate <= 80)
@@ -30,7 +30,7 @@ void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode lat
     else
         hilbertIir.prepare(rate, channels);
     if (mode == LatencyMode::Studio)
-        studioTaper.prepare(rate, channels, 0, 120, 300, samples(96));
+        studioTaper.prepare(rate, channels, 0, taperHz, std::clamp(taperHz * 2.5, taperHz + 60, 600.0), samples(96));
     else
         liveTaper.prepare(rate, channels, 0, 60, usesIir() ? liveFadeMs : 12);
 
@@ -53,6 +53,13 @@ void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode lat
     orderedKick.resize(transformSize);
     followAlpha = -std::expm1(-1 / (rate * 0.075));
     reset();
+}
+
+int PhaseAlignmentEngine::setBassAdvance(int count) noexcept
+{
+    const auto available = settings.rotation == RotationMode::SubTaper ? taperInputDelay : hilbertInputDelay;
+    bassAdvance = std::clamp(count, 0, std::max(0, available));
+    return bassAdvance;
 }
 
 void PhaseAlignmentEngine::reset() noexcept
@@ -132,17 +139,18 @@ void PhaseAlignmentEngine::applyAngle() noexcept
     if (settings.rotation == RotationMode::Light)
         angle = std::cos(angle) < 0 ? detail::pi : 0;
     telemetry.angleRadians = angle;
-    if (angle == appliedAngle && appliedRotation == settings.rotation && appliedHz == telemetry.dominantHz)
+    const double referenceHz = telemetry.dominantHz * settings.taperReferenceScale;
+    if (angle == appliedAngle && appliedRotation == settings.rotation && appliedHz == referenceHz)
         return;
     appliedAngle = angle;
     appliedRotation = settings.rotation;
-    appliedHz = telemetry.dominantHz;
+    appliedHz = referenceHz;
     if (settings.rotation == RotationMode::SubTaper)
     {
         if (mode == LatencyMode::Studio)
             studioTaper.setPhase(angle);
         else
-            liveTaper.setPhase(angle, telemetry.dominantHz);
+            liveTaper.setPhase(angle, referenceHz);
     }
     else
         crossfader.setPhase(angle, settings.rotation == RotationMode::Light
@@ -222,10 +230,14 @@ void PhaseAlignmentEngine::collect(double kick, double bassI, double bassQ) noex
             if (estimate.valid && settings.align == AlignMode::PerHit && settings.rotation == RotationMode::Light)
                 protectLightPolarity(event, estimate);
         }
+        const auto onset = event.onset;
         std::move(pending.begin() + index + 1, pending.begin() + eventCount, pending.begin() + index);
         --eventCount;
         if (estimate.valid)
+        {
+            telemetry.lastDecidedOnset = onset;
             accept(estimate, sums);
+        }
     }
 }
 
@@ -334,8 +346,8 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
     {
         bassDelay[ch][write] = bass[ch][frame];
         mono += bass[ch][frame];
-        hilbertInput[ch] = bassDelay[ch][delayed(hilbertInputDelay)];
-        taperInput[ch] = bassDelay[ch][delayed(taperInputDelay)];
+        hilbertInput[ch] = bassDelay[ch][delayed(std::max(0, hilbertInputDelay - bassAdvance))];
+        taperInput[ch] = bassDelay[ch][delayed(std::max(0, taperInputDelay - bassAdvance))];
     }
     bassHistory[history] = bassLow.process(mono / channels);
 

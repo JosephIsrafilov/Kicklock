@@ -27,6 +27,7 @@ public:
         double retriggerMs = 100;
         double optimizeAtMs = 36;
         double bpm = 120;
+        double taperReferenceScale = 1;
         MusicalTime::Unit retriggerUnit = MusicalTime::Unit::Ms;
         MusicalTime::Unit optimizeUnit = MusicalTime::Unit::Ms;
     };
@@ -42,13 +43,16 @@ public:
         AutoAlignStatus autoAlign = AutoAlignStatus::Idle;
         std::int64_t lastOnset = -1;
         std::int64_t lastDecision = -1;
+        std::int64_t lastDecidedOnset = -1;
     };
 
     static constexpr double liveBodyStartMs = 5;
     static constexpr double liveBodyEndMs = 23;
     static constexpr double liveBodyRampMs = 4;
     static constexpr double liveFadeMs = 9;
-    void prepare(double sampleRate, int channels, LatencyMode mode);
+    void prepare(double sampleRate, int channels, LatencyMode mode, double taperHz = 120);
+    int setBassAdvance(int samples) noexcept;
+    void transitionTaperBasis(SubTaperAllPassFIR::Basis& basis) noexcept { studioTaper.transitionToBasis(basis); }
     void reset() noexcept;
     // Control methods and telemetry belong to the processing thread.
     void setSettings(Settings settings) noexcept;
@@ -105,6 +109,7 @@ private:
     std::vector<double> kickDelay, kickLowDelay, bassHistory, kickHistory, orderedBass, orderedKick;
     std::int64_t clock = 0, lastFollow = 0;
     double rate = 48000, learnedAngle = 0, followAlpha = 0, optimizeMs = 36;
+    int bassAdvance = 0;
     int retrigger = 0, latency = 0, channels = 0, hilbertInputDelay = 0, taperInputDelay = 0;
     bool inverted = false;
     double appliedAngle = 0, appliedHz = 60;
