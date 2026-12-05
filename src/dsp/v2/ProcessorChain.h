@@ -11,7 +11,7 @@
 
 namespace kicklock::v2
 {
-class ProcessorChain final : private juce::Timer
+class ProcessorChain final : private juce::Timer, private juce::Thread
 {
 public:
     struct Manual
@@ -47,6 +47,7 @@ private:
     };
     struct ScopeSample { float kick, dry, wet, gain; };
     void timerCallback() override;
+    void run() override;
     void updateControls() noexcept;
     void storeScope(ScopeSample sample, bool present) noexcept;
     void publishScope(bool present) noexcept;
@@ -59,7 +60,8 @@ private:
     KickShapedDucker ducker;
     SubMonoProcessor mono;
     PeakMonitorAndGuard peak;
-    ClicklessBypass bypass, phaseBypass;
+    ClicklessBypass bypass, polarityFade, allpassFade;
+    juce::SmoothedValue<double> manualDelay;
     juce::dsp::LinkwitzRileyFilter<double> manualLow, nominalLow;
     std::array<std::array<Allpass, 4>, 2> rotation {};
     std::array<double, 5> coefficients {1, 0, 0, 0, 0};
@@ -81,8 +83,10 @@ private:
     ScopeFrame capture {};
     TripleBuffer<ScopeFrame> scope;
     using TaperBasis = SubTaperAllPassFIR::Basis;
-    std::mutex configurationMutex;
+    std::mutex timerMutex;
+    juce::WaitableEvent taperChanged;
     std::atomic<TaperBasis*> pendingTaper {nullptr}, retiredTaper {nullptr};
-    float preparedTaper = 120;
+    float initialTaper = 120;
+    std::atomic<float> requestedTaper {120};
 };
 }

@@ -134,6 +134,14 @@ void SubTaperAllPassFIR::setPhase(double radians) noexcept
     position = 0;
 }
 
+void SubTaperAllPassFIR::feedSampleOnly(const float* const* input) noexcept
+{
+    for (int ch = 0; ch < channels; ++ch)
+        convolution.feedSampleOnly(ch, input[ch][0]);
+    if (position < length && ++position == length)
+        active = 1 - active;
+}
+
 void SubTaperAllPassFIR::process(const float* const* input, float* const* output, int frames) noexcept
 {
     for (int i = 0; i < frames; ++i)
@@ -143,8 +151,8 @@ void SubTaperAllPassFIR::process(const float* const* input, float* const* output
         for (int ch = 0; ch < channels; ++ch)
         {
             float second = 0;
-            const float first = convolution.processSample(ch, input[ch][i], &second);
-            output[ch][i] = active == 0 ? std::lerp(first, second, alpha) : std::lerp(second, first, alpha);
+            const float first = convolution.processSample(ch, input[ch][i], position == length ? nullptr : &second, active);
+            output[ch][i] = std::lerp(first, second, alpha);
         }
         if (position < length && ++position == length)
             active = 1 - active;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 namespace kicklock::v2
 {
 class PeakMonitorAndGuard
@@ -13,6 +15,7 @@ public:
     bool overZeroDb() const noexcept { return postPeak > 1; }
 private:
     float prePeak = 0, postPeak = 0;
-    double gain = 1, attack = 0, release = 0;
+    std::array<double, 2> gain {1, 1};
+    double release = 0;
 };
 }

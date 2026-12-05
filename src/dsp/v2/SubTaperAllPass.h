@@ -18,6 +18,7 @@ public:
     // RT-safe, serialized with process().
     void setPhase(double radians) noexcept;
     void process(const float* const* input, float* const* output, int frames) noexcept;
+    void feedSampleOnly(const float* const* input) noexcept;
     int getLatencySamples() const noexcept { return latency; }
 
 private:

@@ -31,7 +31,8 @@ public:
     using BasisWeights = std::array<float, basisSize>;
     void setBasisWeights(int slot, const BasisWeights& weights) noexcept;
     void process(const float* const* input, float* const* output, int frames) noexcept;
-    float processSample(int channel, float input, float* secondOutput = nullptr) noexcept;
+    float processSample(int channel, float input, float* secondOutput = nullptr, int activeSlot = 0) noexcept;
+    void feedSampleOnly(int channel, float input) noexcept;
     int getLatencySamples() const noexcept { return 0; }
 
 private:
@@ -39,7 +40,7 @@ private:
     {
         std::vector<Spectrum> history;
         std::array<Block, 2> tail {};
-        Block direct {};
+        std::array<float, 2 * partitionSize> direct {};
         Block previous {};
         Block current {};
         std::array<bool, 2> dirty {};
@@ -51,6 +52,9 @@ private:
     void transform(Spectrum& data, bool inverse) const noexcept;
     void renderTail(Channel& channel, int slot) noexcept;
     void finishBlock(Channel& channel) noexcept;
+    void pushSample(Channel& channel, float input) noexcept;
+    void advanceSample(Channel& channel) noexcept;
+    float directSample(const Channel& channel, int slot) const noexcept;
 
     std::array<Channel, 2> channels;
     std::array<Block, 2> directTaps {};

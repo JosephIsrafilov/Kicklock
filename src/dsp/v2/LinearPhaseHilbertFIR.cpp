@@ -28,6 +28,17 @@ void LinearPhaseHilbertFIR::reset() noexcept
         std::fill(line.begin(), line.end(), 0.0f);
 }
 
+void LinearPhaseHilbertFIR::feedSampleOnly(const float* const* input) noexcept
+{
+    for (int ch = 0; ch < channels; ++ch)
+    {
+        delay[ch][position] = input[ch][0];
+        convolution.feedSampleOnly(ch, input[ch][0]);
+    }
+    if (++position == latency)
+        position = 0;
+}
+
 void LinearPhaseHilbertFIR::process(const float* const* input, float* const* inPhase,
                                    float* const* quadrature, int frames) noexcept
 {

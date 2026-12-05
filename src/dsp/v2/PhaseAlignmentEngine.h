@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AnalyticPhaseEstimator.h"
+#include "ClicklessBypass.h"
 #include "DualBranchCrossfader.h"
 #include "EllipticHilbertIIR.h"
 #include "KickOnsetDetector.h"
@@ -51,7 +52,8 @@ public:
     static constexpr double liveBodyRampMs = 4;
     static constexpr double liveFadeMs = 9;
     void prepare(double sampleRate, int channels, LatencyMode mode, double taperHz = 120);
-    int setBassAdvance(int samples) noexcept;
+    void setBassAdvance(double count) noexcept { bassAdvance = count; }
+    double getBassAdvance() const noexcept { return renderedAdvance; }
     void transitionTaperBasis(SubTaperAllPassFIR::Basis& basis) noexcept { studioTaper.transitionToBasis(basis); }
     void reset() noexcept;
     // Control methods and telemetry belong to the processing thread.
@@ -101,6 +103,7 @@ private:
     SubTaperAllPassFIR studioTaper;
     LiveSubTaperAllPass liveTaper;
     DualBranchCrossfader crossfader;
+    ClicklessBypass taperMix;
     LowPass kickLow, bassLow, iLow, qLow;
     Sums followSums, autoSums;
     std::array<Event, 8> pending {};
@@ -109,7 +112,7 @@ private:
     std::vector<double> kickDelay, kickLowDelay, bassHistory, kickHistory, orderedBass, orderedKick;
     std::int64_t clock = 0, lastFollow = 0;
     double rate = 48000, learnedAngle = 0, followAlpha = 0, optimizeMs = 36;
-    int bassAdvance = 0;
+    double bassAdvance = 0, renderedAdvance = 0;
     int retrigger = 0, latency = 0, channels = 0, hilbertInputDelay = 0, taperInputDelay = 0;
     bool inverted = false;
     double appliedAngle = 0, appliedHz = 60;

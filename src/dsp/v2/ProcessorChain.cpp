@@ -3,15 +3,26 @@
 
 namespace kicklock::v2
 {
-ProcessorChain::ProcessorChain(juce::AudioProcessor& owner) : processor(owner) {}
+using detail::choiceIndex;
+ProcessorChain::ProcessorChain(juce::AudioProcessor& owner) : juce::Thread("KickLock Sub-Taper"), processor(owner) {}
 ProcessorChain::~ProcessorChain()
 {
     stop();
-    const std::lock_guard lock(configurationMutex);
+}
+
+void ProcessorChain::stop() noexcept
+{
+    stopTimer();
+    {
+        // stopTimer does not wait for a callback already on the message thread.
+        const std::lock_guard lock(timerMutex);
+    }
+    signalThreadShouldExit();
+    taperChanged.signal();
+    waitForThreadToExit(-1);
     delete pendingTaper.exchange(nullptr);
     delete retiredTaper.exchange(nullptr);
 }
-void ProcessorChain::stop() noexcept { stopTimer(); }
 
 void ProcessorChain::bind(juce::AudioProcessorValueTreeState& state)
 {
@@ -22,9 +33,7 @@ void ProcessorChain::bind(juce::AudioProcessorValueTreeState& state)
 void ProcessorChain::prepare(double sampleRate, int count)
 {
     stop();
-    std::unique_lock lock(configurationMutex);
-    delete pendingTaper.exchange(nullptr);
-    delete retiredTaper.exchange(nullptr);
+
     rate = sampleRate;
     channels = std::clamp(count, 1, 2);
     for (std::size_t i = 0; i < controls.size(); ++i)
@@ -36,7 +45,8 @@ void ProcessorChain::prepare(double sampleRate, int count)
     for (int i = 0; i < 3; ++i)
         engines[i].prepare(rate, channels, static_cast<PhaseAlignmentEngine::LatencyMode>(i), controls[Taper]);
 
-    preparedTaper = controls[Taper];
+    initialTaper = controls[Taper];
+    requestedTaper.store(initialTaper, std::memory_order_relaxed);
     const auto capacity = static_cast<std::size_t>(engines[0].getLatencySamples() + 1);
     for (auto& line : dryLines)
         line.assign(capacity, 0);
@@ -54,9 +64,12 @@ void ProcessorChain::prepare(double sampleRate, int count)
     mono.prepare(rate);
     peak.prepare(rate);
     bypass.prepare(rate);
-    phaseBypass.prepare(rate);
-    phaseBypass.reset(true);
-    mode = static_cast<int>(controls[Latency]);
+    bypass.reset(controls[Bypass] > 0.5f);
+    polarityFade.prepare(rate);
+    allpassFade.prepare(rate);
+    manualDelay.reset(rate, 0.015);
+    manualDelay.setCurrentAndTargetValue(0);
+    mode = choiceIndex(controls[Latency], 2);
     activeLatency.store(engines[mode].getLatencySamples(), std::memory_order_release);
     autoAlign.store(false, std::memory_order_relaxed);
     write = manualWrite = hold = seenHits = scopeWrite = captureWrite = scopeTicks = 0;
@@ -68,7 +81,7 @@ void ProcessorChain::prepare(double sampleRate, int count)
     scopeClock = 0;
     capturing = false;
     controlCountdown = 0;
-    lock.unlock();
+    startThread();
     syncHostLatency();
     startTimerHz(50);
 }
@@ -80,18 +93,35 @@ void ProcessorChain::syncHostLatency()
 
 void ProcessorChain::timerCallback()
 {
+    const std::lock_guard lock(timerMutex);
     syncHostLatency();
-    const std::lock_guard lock(configurationMutex);
     delete retiredTaper.exchange(nullptr, std::memory_order_acq_rel);
     const float target = parameters[Taper]->load(std::memory_order_relaxed);
-    if (target == preparedTaper || pendingTaper.load(std::memory_order_acquire) != nullptr)
-        return;
+    if (target != requestedTaper.exchange(target, std::memory_order_relaxed))
+        taperChanged.signal();
+}
 
-    const auto f2 = std::clamp(double(target) * 2.5, double(target) + 60, 600.0);
-    auto basis = std::make_unique<TaperBasis>(
-        SubTaperAllPassFIR::buildBasis(rate, target, f2, engines[0].getLatencySamples()));
-    pendingTaper.store(basis.release(), std::memory_order_release);
-    preparedTaper = target;
+void ProcessorChain::run()
+{
+    float prepared = initialTaper;
+    while (!threadShouldExit())
+    {
+        taperChanged.wait();
+        while (!threadShouldExit())
+        {
+            const float target = requestedTaper.load(std::memory_order_relaxed);
+            if (target == prepared)
+                break;
+            const auto f2 = std::clamp(double(target) * 2.5, double(target) + 60, 600.0);
+            auto basis = std::make_unique<TaperBasis>(
+                SubTaperAllPassFIR::buildBasis(rate, target, f2, engines[0].getLatencySamples()));
+            if (!threadShouldExit() && target == requestedTaper.load(std::memory_order_relaxed))
+            {
+                delete pendingTaper.exchange(basis.release(), std::memory_order_acq_rel);
+                prepared = target;
+            }
+        }
+    }
 }
 
 double ProcessorChain::Allpass::tick(double x, const std::array<double, 5>& c) noexcept
@@ -113,7 +143,7 @@ void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual) noex
             engines[0].transitionTaperBasis(*basis);
             retiredTaper.store(basis, std::memory_order_release);
         }
-    const int nextMode = static_cast<int>(parameters[Latency]->load(std::memory_order_relaxed));
+    const int nextMode = choiceIndex(parameters[Latency]->load(std::memory_order_relaxed), 2);
     if (mode != nextMode)
     {
         mode = nextMode;
@@ -134,15 +164,15 @@ void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual) noex
         controls[p] = smoothed[p].getTargetValue();
 
     bypass.setBypassed(forcedBypass || controls[Bypass] > 0.5f);
-    if (manual.allpass)
-    {
-        const double w = 2 * detail::pi * std::min(double(manual.frequency), rate * 0.45) / rate;
-        const double alpha = std::sin(w) / (2 * manual.q);
-        const double scale = 1 / (1 + alpha);
-        const double a1 = -2 * std::cos(w) * scale;
-        const double a2 = (1 - alpha) * scale;
-        coefficients = {a2, a1, 1, a1, a2};
-    }
+    manualDelay.setTargetValue(rate * manual.delayMs / 1000);
+    polarityFade.setBypassed(manual.polarity);
+    allpassFade.setBypassed(manual.allpass);
+    const double w = 2 * detail::pi * std::min(double(manual.frequency), rate * 0.45) / rate;
+    const double alpha = std::sin(w) / (2 * manual.q);
+    const double scale = 1 / (1 + alpha);
+    const double a1 = -2 * std::cos(w) * scale;
+    const double a2 = (1 - alpha) * scale;
+    coefficients = {a2, a1, 1, a1, a2};
     if (manual.crossover && configuredManualCrossover != manual.crossoverHz)
     {
         configuredManualCrossover = manual.crossoverHz;
@@ -156,20 +186,20 @@ void ProcessorChain::updateControls() noexcept
 {
     auto& engine = engines[mode];
     PhaseAlignmentEngine::Settings settings;
-    settings.align = static_cast<PhaseAlignmentEngine::AlignMode>(int(controls[Align]));
-    settings.rotation = static_cast<PhaseAlignmentEngine::RotationMode>(int(controls[Rotation]));
+    settings.align = static_cast<PhaseAlignmentEngine::AlignMode>(choiceIndex(controls[Align], 2));
+    settings.rotation = static_cast<PhaseAlignmentEngine::RotationMode>(choiceIndex(controls[Rotation], 2));
     settings.thresholdDb = controls[Threshold];
     settings.optimizeAtMs = controls[Optimize];
-    settings.optimizeUnit = static_cast<MusicalTime::Unit>(int(controls[OptimizeSync]));
+    settings.optimizeUnit = static_cast<MusicalTime::Unit>(choiceIndex(controls[OptimizeSync], 9));
     settings.retriggerMs = controls[Retrigger];
-    settings.retriggerUnit = static_cast<MusicalTime::Unit>(int(controls[RetriggerSync]));
+    settings.retriggerUnit = static_cast<MusicalTime::Unit>(choiceIndex(controls[RetriggerSync], 9));
     settings.manualPhaseOffsetDeg = controls[Phase];
     settings.bpm = tempo;
     settings.taperReferenceScale = controls[Taper] / 120;
     engine.setSettings(settings);
     if (autoAlign.exchange(false, std::memory_order_acq_rel))
         engine.triggerAutoAlignOnce();
-    ducker.setParameters(static_cast<KickShapedDucker::DuckMode>(int(controls[Duck])), controls[Amount] / 100,
+    ducker.setParameters(static_cast<KickShapedDucker::DuckMode>(choiceIndex(controls[Duck], 2)), controls[Amount] / 100,
                          controls[DuckFrequency], controls[Release]);
     mono.setParameters(controls[Mono] > 0.5f, controls[MonoFrequency]);
 }
@@ -185,7 +215,8 @@ ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, boo
     }
 
     auto& engine = engines[mode];
-    const int advance = engine.setBassAdvance(static_cast<int>(std::lround(std::max(0.0, -rate * overrides.delayMs / 1000))));
+    const double delaySamples = manualDelay.getNextValue();
+    engine.setBassAdvance(std::max(0.0, -delaySamples));
     Frame result;
     const float* in[] {&bass[0], &bass[1]};
     float* out[] {&result.bass[0], &result.bass[1]};
@@ -200,43 +231,40 @@ ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, boo
     const int delay = latency();
     const int capacity = static_cast<int>(dryLines[0].size());
     const int read = (write + capacity - delay) % capacity;
-    const int advancedRead = (read + advance) % capacity;
-    const double extraDelay = std::max(0.0, rate * overrides.delayMs / 1000);
-    const int whole = static_cast<int>(extraDelay);
     const int manualCapacity = static_cast<int>(manualLines[0].size());
-    const int tap = (manualWrite + manualCapacity - whole) % manualCapacity;
+    const auto readTap = [&](const auto& line, double samples)
+    {
+        const auto whole = static_cast<int>(samples);
+        const auto tap = (manualWrite + manualCapacity - whole) % manualCapacity;
+        const auto fraction = samples - whole;
+        const double x = line[tap];
+        return fraction == 0 ? x : std::lerp(x, double(line[(tap + manualCapacity - 1) % manualCapacity]), fraction);
+    };
+    const double advance = engine.getBassAdvance();
+    const double extraDelay = std::max(0.0, delaySamples);
+    const double polarity = 1 - 2 * polarityFade.nextMix();
+    const double allpass = allpassFade.nextMix();
     std::array<float, 2> dry {};
-    const bool phaseActive = std::abs(engine.getTelemetry().angleRadians) > 1e-8
-        || (result.present && controls[Align] != 2);
-    phaseBypass.setBypassed(!phaseActive);
-    const float phaseDry = phaseBypass.nextMix();
-    const bool splitAdvance = advance > 0 && overrides.crossover;
-    const int nominalTap = (manualWrite + manualCapacity - advance) % manualCapacity;
-    const bool manualActive = extraDelay > 0 || splitAdvance || overrides.polarity || overrides.allpass;
     for (int ch = 0; ch < channels; ++ch)
     {
         dryLines[ch][write] = bass[ch];
         dry[ch] = dryLines[ch][read];
-        const float x = ClicklessBypass::process(result.bass[ch], dryLines[ch][advancedRead], phaseDry);
-        advanceLines[ch][manualWrite] = x;
-        const double nominal = advanceLines[ch][nominalTap];
-        const double low = overrides.crossover ? manualLow.processSample(ch, x) : x;
-        const double high = overrides.crossover
-            ? nominal - nominalLow.processSample(ch, nominal) : 0;
-        manualLines[ch][manualWrite] = static_cast<float>(low);
-        if (!manualActive)
+        const double x = result.bass[ch];
+        advanceLines[ch][manualWrite] = static_cast<float>(x);
+        double low = x, high = 0;
+        if (overrides.crossover)
         {
-            result.bass[ch] = x;
-            continue;
+            double unused = 0;
+            manualLow.processSample(ch, x, low, unused);
+            nominalLow.processSample(ch, readTap(advanceLines[ch], advance), unused, high);
         }
-        double wet = extraDelay > 0 ? std::lerp(double(manualLines[ch][tap]),
-            double(manualLines[ch][(tap + manualCapacity - 1) % manualCapacity]), extraDelay - whole) : low;
-        if (overrides.polarity)
-            wet = -wet;
-        if (overrides.allpass)
-            for (int stage = 0; stage < overrides.stages; ++stage)
-                wet = rotation[ch][stage].tick(wet, coefficients);
-        result.bass[ch] = static_cast<float>((splitAdvance ? high : double(x) - low) + wet);
+        manualLines[ch][manualWrite] = static_cast<float>(low);
+        const double wet = polarity * readTap(manualLines[ch], extraDelay);
+        // Keep the all-pass state warm even while its dry gain is one.
+        double filtered = wet;
+        for (int stage = 0; stage < overrides.stages; ++stage)
+            filtered = rotation[ch][stage].tick(filtered, coefficients);
+        result.bass[ch] = static_cast<float>(high + std::lerp(wet, filtered, allpass));
     }
     write = (write + 1) % capacity;
     manualWrite = (manualWrite + 1) % manualCapacity;
@@ -249,7 +277,7 @@ ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, boo
     {
         result.dry += dry[ch] / static_cast<float>(channels);
         result.processed += result.bass[ch] / static_cast<float>(channels);
-        switch (static_cast<int>(controls[Listen]))
+        switch (choiceIndex(controls[Listen], 3))
         {
             case 1: result.bass[ch] += result.kick; break;
             case 2: result.bass[ch] = result.kick; break;
@@ -357,16 +385,16 @@ void ProcessorChain::publishScope(bool present) noexcept
     capture.sumPeakDb = peak.sumPeakDb();
     capture.peakDeltaDb = peak.peakDeltaDb();
     capture.optimizeAtMs = static_cast<float>(MusicalTime::milliseconds(
-        static_cast<MusicalTime::Unit>(int(controls[OptimizeSync])), controls[Optimize], tempo));
+        static_cast<MusicalTime::Unit>(choiceIndex(controls[OptimizeSync], 9)), controls[Optimize], tempo));
     capture.windowMs = 115;
     capture.sidechainPresent = present;
     capture.bypassed = forcedBypass || controls[Bypass] > 0.5f;
     capture.overZeroDb = peak.overZeroDb();
     capture.autoAlignOnceActive = telemetry.autoAlign == PhaseAlignmentEngine::AutoAlignStatus::Collecting;
     capture.latencySamples = latency();
-    capture.alignMode = static_cast<int>(controls[Align]);
+    capture.alignMode = choiceIndex(controls[Align], 2);
     capture.latencyMode = mode;
-    capture.rotationMode = static_cast<int>(controls[Rotation]);
+    capture.rotationMode = choiceIndex(controls[Rotation], 2);
     capture.frameSeq = ++sequence;
     scope.publish(capture);
     peak.beginWindow();

@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "dsp/v2/ProcessorChain.h"
+#include "dsp/v2/DspMath.h"
 
 juce::AudioProcessorParameter* KickLockAudioProcessor::getBypassParameter() const
 {
@@ -87,7 +88,7 @@ void KickLockAudioProcessor::processV2Block(juce::AudioBuffer<float>& buffer, bo
     const auto allpassHz = allpass && pitchTrackParam->load() > 0.5f && pitch > 0
         ? std::clamp(pitch, 20.0f, 500.0f) : getEffectiveAllpassFreqHz();
     v2Chain->beginBlock(bpm, bypassed, { getEffectiveDelayMs(), allpassHz,
-        rotatorQParam->load(), crossover, 2 + int(rotatorStagesParam->load()),
+        rotatorQParam->load(), crossover, 2 + kicklock::v2::detail::choiceIndex(rotatorStagesParam->load(), 2),
         getEffectivePolarityInvert(), allpass, crossoverEnableParamRaw->load() > 0.5f });
 
     const int sideChannels = connected ? sidechain.getNumChannels() : 0;

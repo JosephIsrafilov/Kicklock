@@ -8,6 +8,14 @@ namespace kicklock::v2::detail
 {
 inline constexpr double pi = std::numbers::pi;
 
+inline int choiceIndex(float value, int maxIndex) noexcept
+{
+    // Bound the input before lround as well, to keep NaN/overflow out of it.
+    if (std::isnan(value))
+        return 0;
+    return static_cast<int>(std::lround(std::clamp(value, 0.0f, static_cast<float>(maxIndex))));
+}
+
 inline double besselI0(double x) noexcept
 {
     double sum = 1;

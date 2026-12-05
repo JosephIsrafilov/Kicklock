@@ -7,6 +7,7 @@
 #include <chrono>
 #include <thread>
 #include "PluginProcessor.h"
+#include "../audio/AudioFixtureGenerators.h"
 #include "KickShapedDucker.h"
 #include "SubMonoProcessor.h"
 #include "PeakMonitorAndGuard.h"
@@ -19,6 +20,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <new>
 #include <numbers>
 #include <string_view>
@@ -210,17 +212,22 @@ void testConvolver()
     std::array<float, 530> replacement {};
     replacement.back() = 1;
     constexpr int switchAt = 711;
+    filter.replaceKernel(1, replacement);
     double historyError = 0;
     for (int i = 0; i < frames; ++i)
     {
-        if (i == switchAt)
-            filter.replaceKernel(1, replacement);
-        float reserve = 0;
-        filter.processSample(0, input.left[i], &reserve);
-        if (i >= switchAt)
+        if (i < switchAt)
+            filter.feedSampleOnly(0, input.left[i]);
+        else
+        {
+            float first = 0;
+            const float reserve = filter.processSample(0, input.left[i], i < switchAt + 48 ? &first : nullptr, 1);
             historyError = std::max(historyError, std::abs(double(reserve) - input.left[i - 529]));
+            if (i < switchAt + 48)
+                historyError = std::max(historyError, std::abs(double(first) - expected.left[i]));
+        }
     }
-    check(historyError < 1e-5, "Convolver reserve receives pre-switch history");
+    check(historyError < 1e-5, "Convolver wakes both slots mid-partition and then renders reserve alone");
     std::cout << "Convolver shared_FDL_error=" << historyError << '\n';
     std::cout << "Convolver delay=" << filter.getLatencySamples() << " oracle_error=" << oracleError
               << " block_error=" << chunkError << '\n';
@@ -1415,13 +1422,25 @@ void testPostChain()
 
     PeakMonitorAndGuard guard;
     guard.prepare(fs);
-    const float dry = 0.8f;
-    bass = 0.8f;
-    guard.process(&bass, &dry, 1, 0.5f, true);
-    const double guarded = db(std::abs(bass + 0.5f));
-    check(guard.overZeroDb() && std::abs(guard.sumPeakDb() - db(1.3)) < 1e-5 && guarded <= -0.29999,
-          "PeakGuard detects overs and limits even the first sample");
-    guard.prepare(fs);
+    const float dry = 0.7f;
+    bass = dry;
+    guard.process(&bass, &dry, 1, 0.7f, true);
+    const double guarded = db(std::abs(bass + 0.7f));
+    check(!guard.overZeroDb() && std::abs(guard.sumPeakDb() - guarded) < 1e-5 && guarded <= -0.3
+          && std::abs(guard.peakDeltaDb() - (guarded - db(1.4))) < 1e-5 && bass >= 0 && bass <= dry,
+          "PeakGuard attenuates only bass, limits the first sample and measures the limited sum");
+    const float silent = 0;
+    for (const auto kick : {1.0f, float(std::pow(10.0, -1.0 / 20.0)), 1.1f})
+    {
+        guard.beginWindow();
+        bass = silent;
+        guard.process(&bass, &silent, 1, kick, true);
+        check(bass == 0 && std::abs(guard.sumPeakDb() - db(kick)) < 1e-5 && guard.overZeroDb() == (kick > 1),
+              "PeakGuard never injects kick into silent bass, even with prior gain reduction");
+    }
+    bass = -0.12f;
+    guard.process(&bass, &dry, 1, 1.0f, true);
+    check(bass == -0.12f, "PeakGuard leaves peak-reducing bass untouched");
     bass = 0.12f;
     guard.process(&bass, &dry, 1, 0.1f, true);
     check(bass == 0.12f, "PeakGuard leaves quiet sums untouched");
@@ -1625,12 +1644,271 @@ void testProcessorIntegration()
     processor.releaseResources();
 }
 
+void setParameter(KickLockAudioProcessor& processor, const char* id, float value)
+{
+    auto* param = processor.apvts.getParameter(id);
+    param->setValueNotifyingHost(param->convertTo0to1(value));
 }
 
-int main()
+void testChoiceAndManualCrossover()
+{
+    using kicklock::v2::detail::choiceIndex;
+    check(choiceIndex(0.49f, 2) == 0 && choiceIndex(0.5f, 2) == 1 && choiceIndex(1.8f, 2) == 2
+          && choiceIndex(-50, 2) == 0 && choiceIndex(100, 2) == 2
+          && choiceIndex(std::numeric_limits<float>::quiet_NaN(), 2) == 0,
+          "choice index rounds and bounds malformed input");
+    KickLockAudioProcessor processor;
+    processor.applyFactoryPreset(5);
+    setParameter(processor, "v2_latency_mode", 1);
+    setParameter(processor, "crossover_enable", 1);
+    constexpr int blockSize = 128, frames = 16384;
+    processor.prepareToPlay(fs, blockSize);
+    juce::AudioBuffer<float> block(4, blockSize);
+    juce::MidiBuffer midi;
+    std::vector<float> impulse(frames);
+    for (int n = 0; n < frames; n += blockSize)
+    {
+        block.clear();
+        if (n == 0)
+            block.setSample(0, 0, 1);
+        processor.processBlock(block, midi);
+        std::copy_n(block.getReadPointer(0), blockSize, impulse.begin() + n);
+    }
+    double maxErrorDb = 0;
+    for (int i = 0; i <= 300; ++i)
+    {
+        const double hz = 20 * std::pow(1000.0, i / 300.0);
+        maxErrorDb = std::max(maxErrorDb, std::abs(db(std::abs(response(impulse, hz, fs)))));
+    }
+    check(maxErrorDb <= 0.05, "Manual LR4 low + high is all-pass from 20 Hz to 20 kHz");
+    std::cout << "M3.5 LR4 max_magnitude_error_dB=" << maxErrorDb << '\n';
+}
+
+void testLiveNeutralUsesOnePath()
+{
+    KickLockAudioProcessor processor;
+    processor.applyFactoryPreset(5);
+    setParameter(processor, "v2_rotation_mode", 0);
+    constexpr int blockSize = 128;
+    processor.prepareToPlay(fs, blockSize);
+    EllipticHilbertIIR hilbert;
+    hilbert.prepare(fs, 1);
+    juce::AudioBuffer<float> block(4, blockSize);
+    juce::MidiBuffer midi;
+    std::array<double, blockSize> input {}, inPhase {};
+    const double* in[] {input.data()};
+    double* out[] {inPhase.data()};
+    double maxError = 0;
+    for (int offset = 0; offset < 8192; offset += blockSize)
+    {
+        block.clear();
+        for (int i = 0; i < blockSize; ++i)
+            input[i] = block.getWritePointer(0)[i] = float(0.5 * std::sin(2 * pi * 80 * (offset + i) / fs));
+        std::array<double, blockSize> quadrature {};
+        double* q[] {quadrature.data()};
+        hilbert.process(in, out, q, blockSize);
+        processor.processBlock(block, midi);
+        for (int i = 0; i < blockSize; ++i)
+            maxError = std::max(maxError, std::abs(double(block.getSample(0, i)) - inPhase[i]));
+    }
+    check(maxError < 1e-7, "Live Full at zero degrees is one all-pass I path, not a dry mix");
+    std::cout << "M3.5 Live Full I_path_error=" << maxError << '\n';
+}
+
+void testManualAndStudioTransitions()
+{
+    constexpr int blockSize = 128, frames = 32768, change = 12800;
+    juce::MidiBuffer midi;
+    juce::AudioBuffer<float> block(4, blockSize);
+    std::size_t audioAllocations = 0, timerAllocations = 0;
+    const auto setup = [&](KickLockAudioProcessor& processor, bool taper, float hz)
+    {
+        processor.applyFactoryPreset(5);
+        setParameter(processor, "v2_latency_mode", 0);
+        setParameter(processor, "v2_rotation_mode", taper ? 1.0f : 0.0f);
+        setParameter(processor, "v2_sub_taper_freq", hz);
+        setParameter(processor, "v2_manual_phase_deg", 75);
+        processor.prepareToPlay(fs, blockSize);
+    };
+    const auto fill = [&](int n)
+    {
+        block.clear();
+        for (int i = 0; i < blockSize; ++i)
+            block.setSample(0, i, float(0.5 * std::sin(2 * pi * 165 * (n + i) / fs)));
+    };
+    const auto process = [&](KickLockAudioProcessor& processor)
+    {
+        AllocationGuard guard(audioAllocations);
+        processor.processBlock(block, midi);
+    };
+    for (const auto* id : {"polarity_invert", "allpass_enable", "delay_ms", "v2_rotation_mode"})
+    {
+        KickLockAudioProcessor processor;
+        setup(processor, false, 120);
+        std::vector<float> output(frames);
+        for (int n = 0; n < frames; n += blockSize)
+        {
+            if (n == change)
+                setParameter(processor, id, std::string_view(id) == "delay_ms" ? -2.5f : 1.f);
+            if (n == change + 4096)
+                setParameter(processor, id, std::string_view(id) == "delay_ms" ? 2.5f : 0.f);
+            fill(n);
+            process(processor);
+            std::copy_n(block.getReadPointer(0), blockSize, output.begin() + n);
+        }
+        output.erase(output.begin(), output.begin() + 8192);
+        const auto hf = highBandDbfs(output);
+        check(hf < -52, id);
+        std::cout << "M3.5 transition " << id << " HF_dBFS=" << hf << '\n';
+    }
+
+    KickLockAudioProcessor changed, reference;
+    setup(changed, true, 120);
+    setup(reference, true, 330);
+    changed.apvts.copyState();
+    reference.apvts.copyState();
+    std::vector<float> output;
+    output.reserve(frames);
+    double initialDifference = 0, lastDifference = 0, maxTimerMs = 0;
+    auto& taperHz = *changed.apvts.getRawParameterValue("v2_sub_taper_freq");
+    for (int n = 0; n < frames; n += blockSize)
+    {
+        if (n == change)
+            taperHz.store(260, std::memory_order_relaxed);
+        if (n == change + blockSize)
+            taperHz.store(330, std::memory_order_relaxed);
+        fill(n);
+        process(changed);
+        std::array<float, blockSize> candidate;
+        std::copy_n(block.getReadPointer(0), blockSize, candidate.begin());
+        if (n >= 8192)
+            output.insert(output.end(), candidate.begin(), candidate.end());
+        fill(n);
+        process(reference);
+        lastDifference = 0;
+        for (int i = 0; i < blockSize; ++i)
+            lastDifference = std::max(lastDifference, std::abs(double(candidate[i]) - block.getSample(0, i)));
+        if (n == change - blockSize)
+            initialDifference = lastDifference;
+        if (n >= change)
+        {
+            // Advance wall time for the real message-thread timer and worker.
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            const auto start = std::chrono::steady_clock::now();
+            {
+                AllocationGuard guard(timerAllocations);
+                juce::Timer::callPendingTimersSynchronously();
+            }
+            maxTimerMs = std::max(maxTimerMs, std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count());
+        }
+    }
+    const auto taperHf = highBandDbfs(output);
+    check(taperHf < -52 && initialDifference > 0.05 && lastDifference < 1e-5,
+          "background Sub-Taper publishes the latest basis and crossfades without a click");
+    check(audioAllocations == 0 && timerAllocations == 0,
+          "manual and taper automation allocate neither in processBlock nor in the message timer");
+    std::cout << "M3.5 taper HF_dBFS=" << taperHf << " initial_error=" << initialDifference
+              << " settled_error=" << lastDifference << " max_timer_ms=" << maxTimerMs
+              << " audio_allocations=" << audioAllocations << " timer_allocations=" << timerAllocations << '\n';
+}
+
+void testCleanV2Fixtures()
+{
+    constexpr int blockSize = 128;
+    juce::AudioBuffer<float> block(4, blockSize);
+    juce::MidiBuffer midi;
+    for (const auto* name : {"repeatable_multi_note", "rapid_transitions"})
+    {
+        const auto fixture = generateAudioFixture(name, fs);
+        KickLockAudioProcessor processor;
+        processor.applyFactoryPreset(5); // Start with all post effects and legacy overrides off.
+        setParameter(processor, "v2_latency_mode", 0);
+        setParameter(processor, "v2_align_mode", 0);
+        setParameter(processor, "v2_rotation_mode", 0);
+        setParameter(processor, "v2_listen_mode", 1); // PDC-aligned kick + processed bass.
+        processor.prepareToPlay(fs, blockSize);
+        const int latency = processor.getLatencySamples();
+        const auto frames = static_cast<int>(fixture.bass.size());
+        AnalyticPhaseEstimator::LowPass wetLow, dryLow;
+        wetLow.prepare(fs);
+        dryLow.prepare(fs);
+        double wetEnergy = 0, dryEnergy = 0;
+        for (int offset = 0; offset < frames + latency; offset += blockSize)
+        {
+            block.clear();
+            for (int i = 0; i < blockSize && offset + i < frames; ++i)
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    block.setSample(ch, i, fixture.bass[offset + i]);
+                    block.setSample(2 + ch, i, fixture.kick[offset + i]);
+                }
+            processor.processBlock(block, midi);
+            for (int i = 0; i < blockSize; ++i)
+            {
+                const int t = offset + i - latency;
+                if (t >= 0 && t < frames)
+                {
+                    const double wet = wetLow.process(block.getSample(0, i));
+                    const double dry = dryLow.process(fixture.bass[t] + fixture.kick[t]);
+                    wetEnergy += wet * wet;
+                    dryEnergy += dry * dry;
+                }
+            }
+        }
+        ScopeFrame scope {};
+        const bool haveScope = processor.readScopeFrame(scope);
+        check(haveScope && std::any_of(scope.clashMap.begin(), scope.clashMap.end(), [](const auto& h) { return h.valid; })
+              && std::isfinite(wetEnergy) && wetEnergy > 0 && dryEnergy > 0,
+              "clean v2 fixture renders finite low band and makes Per-Hit decisions");
+        std::cout << "M3.5 clean v2 " << name << " frames=" << frames << " PDC=" << latency
+                  << " dry_sum_low_energy=" << dryEnergy << " v2_sum_low_energy=" << wetEnergy
+                  << " delta_dB=" << 10 * std::log10(wetEnergy / dryEnergy) << '\n';
+    }
+}
+
+void benchmarkStudio()
+{
+    constexpr int block = 128, frames = int(fs) * 10;
+    std::array<float, block> left {}, right {}, outL {}, outR {};
+    const float* in[] {left.data(), right.data()};
+    float* out[] {outL.data(), outR.data()};
+    for (int i = 0; i < block; ++i)
+    {
+        left[i] = float(0.5 * std::sin(2 * pi * i / block));
+        right[i] = float(0.3 * std::cos(2 * pi * i / block));
+    }
+    for (const auto rotation : {PhaseAlignmentEngine::RotationMode::Full, PhaseAlignmentEngine::RotationMode::SubTaper})
+    {
+        PhaseAlignmentEngine engine;
+        engine.prepare(fs, 2, PhaseAlignmentEngine::LatencyMode::Studio);
+        PhaseAlignmentEngine::Settings settings;
+        settings.align = PhaseAlignmentEngine::AlignMode::Static;
+        settings.rotation = rotation;
+        settings.manualPhaseOffsetDeg = 60;
+        engine.setSettings(settings);
+        for (int n = 0; n < 8192; n += block)
+            engine.process(in, nullptr, nullptr, out, nullptr, block);
+        const auto start = std::chrono::steady_clock::now();
+        for (int n = 0; n < frames; n += block)
+            engine.process(in, nullptr, nullptr, out, nullptr, block);
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::cout << "M3.5 CPU Studio/" << (rotation == PhaseAlignmentEngine::RotationMode::Full ? "Full" : "SubTaper")
+                  << " audio_s=10 wall_s=" << seconds << " realtime_multiplier=" << 10 / seconds << '\n';
+    }
+}
+
+}
+
+int main(int argc, char** argv)
 {
     const juce::ScopedJuceInitialiser_GUI initialiseJuce;
     std::cout << std::fixed << std::setprecision(9);
+    if (argc == 2 && std::string_view(argv[1]) == "--benchmark-studio")
+    {
+        benchmarkStudio();
+        return EXIT_SUCCESS;
+    }
     testConvolver();
     testFir();
     testIir();
@@ -1645,5 +1923,10 @@ int main()
     testPostChain();
     testTripleBuffer();
     testProcessorIntegration();
+    testChoiceAndManualCrossover();
+    testLiveNeutralUsesOnePath();
+    testManualAndStudioTransitions();
+    testCleanV2Fixtures();
+    benchmarkStudio();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -41,6 +41,7 @@ void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode lat
 
     detector.prepare(rate);
     crossfader.prepare(rate, channels, usesIir() ? liveFadeMs : 12);
+    taperMix.prepare(rate);
     estimator.prepare(rate);
     const auto transformSize = static_cast<std::size_t>(estimator.getTransformSize());
     for (auto& line : bassDelay)
@@ -53,13 +54,6 @@ void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode lat
     orderedKick.resize(transformSize);
     followAlpha = -std::expm1(-1 / (rate * 0.075));
     reset();
-}
-
-int PhaseAlignmentEngine::setBassAdvance(int count) noexcept
-{
-    const auto available = settings.rotation == RotationMode::SubTaper ? taperInputDelay : hilbertInputDelay;
-    bassAdvance = std::clamp(count, 0, std::max(0, available));
-    return bassAdvance;
 }
 
 void PhaseAlignmentEngine::reset() noexcept
@@ -94,6 +88,8 @@ void PhaseAlignmentEngine::reset() noexcept
     }
     appliedAngle = appliedHz = 0;
     crossfader.reset();
+    taperMix.reset(settings.rotation == RotationMode::SubTaper);
+    bassAdvance = renderedAdvance = 0;
     setSettings(settings);
 }
 
@@ -110,6 +106,7 @@ void PhaseAlignmentEngine::setSettings(Settings next) noexcept
         lastFollow = clock - retrigger;
     }
     settings = next;
+    taperMix.setBypassed(settings.rotation == RotationMode::SubTaper);
     const double retriggerMs = MusicalTime::milliseconds(settings.retriggerUnit, settings.retriggerMs, settings.bpm);
     const double holdMs = std::clamp(finiteOr(retriggerMs, 100), 20.0, 1000.0);
     retrigger = samples(holdMs);
@@ -334,6 +331,21 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
     const auto delaySize = kickDelay.size();
     const auto write = static_cast<std::size_t>(clock) % delaySize;
     const auto delayed = [&](int count) { return (write + delaySize - count) % delaySize; };
+    const bool studio = mode == LatencyMode::Studio;
+    const bool subTaper = settings.rotation == RotationMode::SubTaper;
+    const float taper = studio ? taperMix.nextMix() : (subTaper ? 1.0f : 0.0f);
+    const bool rotate = !studio || taper < 1;
+    const bool needQuadrature = rotate || settings.align == AlignMode::Follow;
+    const double firAdvance = std::min(bassAdvance, double(hilbertInputDelay));
+    const double taperAdvance = std::min(bassAdvance, double(taperInputDelay));
+    renderedAdvance = std::lerp(firAdvance, taperAdvance, double(taper));
+    const auto readBass = [&](int channel, double count)
+    {
+        const auto whole = static_cast<int>(count);
+        const float x = bassDelay[channel][delayed(whole)];
+        const auto fraction = static_cast<float>(count - whole);
+        return fraction == 0 ? x : std::lerp(x, bassDelay[channel][delayed(whole + 1)], fraction);
+    };
     const auto history = static_cast<std::size_t>(clock) % kickHistory.size();
     const auto kick = (left + right) * 0.5;
     const double filteredKick = kickLow.process(kick);
@@ -346,8 +358,8 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
     {
         bassDelay[ch][write] = bass[ch][frame];
         mono += bass[ch][frame];
-        hilbertInput[ch] = bassDelay[ch][delayed(std::max(0, hilbertInputDelay - bassAdvance))];
-        taperInput[ch] = bassDelay[ch][delayed(std::max(0, taperInputDelay - bassAdvance))];
+        hilbertInput[ch] = readBass(ch, hilbertInputDelay - firAdvance);
+        taperInput[ch] = readBass(ch, taperInputDelay - taperAdvance);
     }
     bassHistory[history] = bassLow.process(mono / channels);
 
@@ -373,9 +385,14 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
         const float* ip[2] {&hilbertInput[0], &hilbertInput[1]};
         float* opI[2] {&i[0], &i[1]};
         float* opQ[2] {&q[0], &q[1]};
-        hilbertFir.process(ip, opI, opQ, 1);
-        iMono = static_cast<double>(i[0]) + i[1];
-        qMono = static_cast<double>(q[0]) + q[1];
+        if (needQuadrature)
+        {
+            hilbertFir.process(ip, opI, opQ, 1);
+            iMono = static_cast<double>(i[0]) + i[1];
+            qMono = static_cast<double>(q[0]) + q[1];
+        }
+        else
+            hilbertFir.feedSampleOnly(ip);
     }
 
     // These three identical low-pass instances consume the current frame.
@@ -391,7 +408,10 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
     {
         const float* ip[2] {&taperInput[0], &taperInput[1]};
         float* op[2] {&wet[0], &wet[1]};
-        studioTaper.process(ip, op, 1);
+        if (taper > 0)
+            studioTaper.process(ip, op, 1);
+        else
+            studioTaper.feedSampleOnly(ip);
     }
     else
     {
@@ -408,9 +428,10 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
     const float* ip[2] {&i[0], &i[1]};
     const float* qp[2] {&q[0], &q[1]};
     float* op[2] {&rotated[0], &rotated[1]};
-    crossfader.process(ip, qp, op, 1);
+    if (rotate)
+        crossfader.process(ip, qp, op, 1);
     for (int ch = 0; ch < channels; ++ch)
-        output[ch][frame] = settings.rotation == RotationMode::SubTaper ? wet[ch] : rotated[ch];
+        output[ch][frame] = std::lerp(rotated[ch], wet[ch], taper);
     if (alignedKick != nullptr)
         alignedKick[frame] = static_cast<float>(kickDelay[delayed(latency)]);
     ++clock;
