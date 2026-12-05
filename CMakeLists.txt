@@ -74,6 +74,7 @@ target_link_libraries(KickLock
 
 enable_testing()
 add_subdirectory(tests)
+add_subdirectory(tests/v2)
 
 option(KICKLOCK_ENABLE_PLUGINVAL "Download pluginval and register a VST3 validation test" ON)
 if(KICKLOCK_ENABLE_PLUGINVAL)

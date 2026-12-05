@@ -1,0 +1,56 @@
+#pragma once
+
+#include <juce_dsp/juce_dsp.h>
+#include <array>
+#include <span>
+#include <vector>
+
+namespace kicklock::v2
+{
+class ZeroLatencyPartitionedConvolver
+{
+public:
+    static constexpr int partitionSize = 128;
+    void prepare(int channels, std::span<const float> impulse, bool reserveSecondKernel = false);
+    void reset() noexcept;
+    // Call on the processing thread or when it is stopped. Capacity is fixed by prepare().
+    void replaceKernel(int slot, std::span<const float> impulse) noexcept;
+    void process(const float* const* input, float* const* output, int frames) noexcept;
+    float processSample(int channel, float input, float* secondOutput = nullptr) noexcept;
+    int getLatencySamples() const noexcept { return 0; }
+
+private:
+    static constexpr int fftSize = 2 * partitionSize;
+    using Complex = std::complex<float>;
+    using Spectrum = std::array<Complex, fftSize>;
+    using Block = std::array<float, partitionSize>;
+
+    struct Channel
+    {
+        std::vector<Spectrum> history;
+        std::array<Block, 2> tail {};
+        Block direct {};
+        Block previous {};
+        Block current {};
+        int write = 0;
+        int head = 0;
+    };
+
+    void loadKernel(int slot, std::span<const float> impulse, bool preparing) noexcept;
+    void transform(Spectrum& data, bool inverse) const noexcept;
+    void renderTail(Channel& channel, int slot) noexcept;
+    void finishBlock(Channel& channel) noexcept;
+
+    std::array<Channel, 2> channels;
+    std::array<Block, 2> directTaps {};
+    std::array<std::vector<Spectrum>, 2> partitions;
+    Spectrum scratch {};
+    Spectrum kernelInput {};
+    std::array<Complex, fftSize / 2> roots {};
+    std::array<int, fftSize> bitReverse {};
+    juce::dsp::FFT kernelFft { 8 };
+    int channelCount = 0;
+    int partitionCount = 0;
+    int slotCount = 1;
+};
+}
