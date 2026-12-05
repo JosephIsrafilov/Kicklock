@@ -50,7 +50,7 @@ private:
     void run() override;
     void updateControls() noexcept;
     void storeScope(ScopeSample sample, bool present) noexcept;
-    void publishScope(bool present) noexcept;
+    void publishScope(bool present, bool triggerLocked) noexcept;
 
     juce::AudioProcessor& processor;
     std::array<PhaseAlignmentEngine, 3> engines;

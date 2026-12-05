@@ -1,164 +1,280 @@
 #include "TestCommon.h"
-
 #include "PluginEditor.h"
-#include "ui/DynamicWorkspace.h"
-
-#include <memory>
+#include "ui/v2/ScopeView.h"
 
 namespace
 {
-    juce::Component* findChildNamed (juce::Component& root, const juce::String& name)
-    {
-        if (root.getName() == name)
-            return &root;
-
-        for (int i = 0; i < root.getNumChildComponents(); ++i)
-            if (auto* found = findChildNamed (*root.getChildComponent (i), name))
-                return found;
-        return nullptr;
-    }
-
-    void setParameterValue (KickLockAudioProcessor& processor, const char* id, float value)
-    {
-        if (auto* parameter = processor.apvts.getParameter (id))
-            parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
-    }
-
-    DynamicWorkspaceViewModel dynamicModelWithStates()
-    {
-        DynamicWorkspaceViewModel model;
-        model.mode = CorrectionMode::Dynamic;
-        model.runtime.source = DynamicMapSource::NewDynamicStateMap;
-        model.runtime.mapValid = true;
-        model.runtime.sidechainPresent = true;
-        model.runtime.stateCount = 2;
-
-        for (int slot = 0; slot < 2; ++slot)
-        {
-            auto& state = model.runtime.states[(size_t) slot];
-            state.occupied = true;
-            state.slot = slot;
-            state.stableStateId = (uint64_t) (101 + slot);
-            state.origin = DynamicStateOrigin::Auto;
-            state.evidence = DynamicStateEvidence::Stable;
-            state.enabled = true;
-            state.hitCount = DynamicStateMapContract::kStableAutoMinimumRepeatableHits;
-            state.repeatability = 0.8f;
-            state.ambiguity = 0.1f;
-            state.hasCorrection = true;
-            state.assessment = DynamicCorrectionAssessment::PredictedImprovement;
-            state.predicted.availability = DynamicMeasurementAvailability::Available;
-            state.predicted.assessment = DynamicCorrectionAssessment::PredictedImprovement;
-        }
-        return model;
-    }
+template<class Component = juce::Component>
+Component* named(juce::Component& root, const juce::String& name)
+{
+    if (root.getName() == name)
+        if (auto* result = dynamic_cast<Component*>(&root)) return result;
+    for (auto* child : root.getChildren())
+        if (auto* result = named<Component>(*child, name)) return result;
+    return nullptr;
 }
 
-class GuiAcceptanceTests : public juce::UnitTest
+juce::MouseEvent mouse(juce::Component& target, juce::Point<float> point, juce::Point<float> start, bool down, bool drag = false)
+{
+    const auto now = juce::Time::getCurrentTime();
+    return {juce::Desktop::getInstance().getMainMouseSource(), point,
+        juce::ModifierKeys(down ? juce::ModifierKeys::leftButtonModifier : 0), 0, 0, 0, 0, 0,
+        &target, &target, now, start, now, 1, drag};
+}
+
+bool click(juce::Component& root, const char* name, bool toggles = false)
+{
+    if (auto* button = named<juce::Button>(root, name))
+    {
+        // Synchronous equivalent of JUCE's button click in a peerless test.
+        if (toggles) button->setToggleState(!button->getToggleState(), juce::sendNotificationSync);
+        else if (button->onClick) button->onClick();
+        return true;
+    }
+    return false;
+}
+
+void set(KickLockAudioProcessor& p, const char* id, float value)
+{
+    auto* param = p.apvts.getParameter(id);
+    param->setValueNotifyingHost(param->convertTo0to1(value));
+}
+float get(KickLockAudioProcessor& p, const char* id) { return p.apvts.getRawParameterValue(id)->load(); }
+
+kicklock::v2::ScopeFrame previewFrame()
+{
+    kicklock::v2::ScopeFrame f {};
+    f.frameSeq = 10000;
+    f.triggerLocked = f.sidechainPresent = true;
+    f.windowMs = 115;
+    f.coherence = 0.84f;
+    f.thetaDeg = 64.2f;
+    f.optimizeAtMs = 36;
+    f.latencySamples = 4608;
+    float peak = 0, dryPeak = 0;
+    for (int i = 0; i < kicklock::v2::kScopeSamples; ++i)
+    {
+        const double t = (i - kicklock::v2::kScopePreTriggerSamples) * 0.115 / (kicklock::v2::kScopeSamples - 1);
+        const double kick = t >= 0 ? 1.04 * std::exp(-t * 19) * std::sin(kTwoPi * (53 * t + 0.72 * (1 - std::exp(-t * 68)))) : 0;
+        const double source = kTwoPi * (49 * t + 27 * t * t);
+        const double envelope = (t < 0 ? 0.48 + 21 * t : 0.55 * std::exp(-t * 9) + 0.13);
+        const double duck = t < 0 ? 1 : 1 - 0.58 * (1 - std::exp(-t * 500)) * std::exp(-t * 26);
+        f.kick[i] = float(kick);
+        f.bassPre[i] = float(envelope * (std::sin(source - 0.91) + 0.17 * std::sin(2 * source)));
+        f.bassPost[i] = float(duck * envelope * (std::sin(source + 0.43) + 0.14 * std::sin(2 * source)));
+        f.sum[i] = f.kick[i] + f.bassPost[i];
+        f.duckGain[i] = float(duck);
+        peak = std::max(peak, std::abs(f.sum[i]));
+        dryPeak = std::max(dryPeak, std::abs(f.bassPre[i] + f.kick[i]));
+    }
+    f.sumPeakDb = juce::Decibels::gainToDecibels(peak);
+    f.peakDeltaDb = f.sumPeakDb - juce::Decibels::gainToDecibels(dryPeak);
+    f.overZeroDb = peak > 1;
+    constexpr float coherences[] {0.87f, 0.64f, 0.33f, 0.80f, 0.57f, 0.79f, 0.72f, 0.84f};
+    for (size_t i = 0; i < f.clashMap.size(); ++i)
+        f.clashMap[i] = {coherences[i], i == 7 ? f.thetaDeg : -32.f + 14.f * float(i), f.sumPeakDb - 0.2f * float(i), true, unsigned(i + 1)};
+    return f;
+}
+}
+
+class GuiAcceptanceTests final : public juce::UnitTest
 {
 public:
-    GuiAcceptanceTests() : juce::UnitTest ("GuiAcceptance", "GuiAcceptance") {}
-
+    GuiAcceptanceTests() : juce::UnitTest("GuiAcceptance", "GuiAcceptance") {}
     void runTest() override
     {
-        beginTest ("Editor opens at a supported size and exposes stable control names");
+        const juce::ScopedJuceInitialiser_GUI js;
+        lifecycle();
+        controls();
+        liveScope();
+        screenshots();
+    }
+private:
+    void lifecycle()
+    {
+        beginTest("Repeated open/close, six scales, advanced panel, and theme persistence");
+        KickLockAudioProcessor p;
+        p.prepareToPlay(48000, 256);
+        for (int pass = 0; pass < 3; ++pass)
         {
-            KickLockAudioProcessor processor;
-            processor.prepareToPlay (48000.0, 256);
-            std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
-
-            expect (editor != nullptr, "processor creates an editor");
-            if (editor == nullptr)
-                return;
-
-            expectGreaterOrEqual (editor->getWidth(), 900, "default width meets the supported minimum");
-            expectGreaterOrEqual (editor->getHeight(), 680, "default height meets the supported minimum");
-            expectLessOrEqual (editor->getWidth(), 2800, "default width is bounded");
-            expectLessOrEqual (editor->getHeight(), 1900, "default height is bounded");
-
-            for (const auto& componentName : { juce::String ("Correction Mode"), juce::String ("Dynamic Strength"),
-                                               juce::String ("Dynamic Workspace"), juce::String ("Dynamic State Inspector"),
-                                               juce::String ("Recent Unknown Events") })
-                expect (findChildNamed (*editor, componentName) != nullptr,
-                        "reachable named component: " + componentName);
-        }
-
-        beginTest ("Mode switching reveals Dynamic workspace and Strength persists through state restore");
-        {
-            KickLockAudioProcessor processor;
-            processor.prepareToPlay (48000.0, 256);
-            std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
-            expect (editor != nullptr);
-            if (editor == nullptr)
-                return;
-
-            auto* workspace = findChildNamed (*editor, "Dynamic Workspace");
-            expect (workspace != nullptr);
-            setParameterValue (processor, "correction_mode", 1.0f);
-            // Parameter listeners deliberately marshal presentation work to
-            // JUCE's message thread. Recreate on the stored mode so this
-            // headless deterministic gate verifies the same construction path
-            // without pretending to run a host message loop.
-            editor.reset (processor.createEditor());
-            workspace = editor != nullptr ? findChildNamed (*editor, "Dynamic Workspace") : nullptr;
-            expect (workspace != nullptr && workspace->isVisible(),
-                    "Dynamic mode makes the workspace reachable after editor recreation");
-
-            auto* strength = dynamic_cast<juce::Slider*> (findChildNamed (*editor, "Dynamic Strength"));
-            expect (strength != nullptr);
-            if (strength != nullptr)
+            std::unique_ptr<juce::AudioProcessorEditor> editor(p.createEditor());
+            juce::Component::SafePointer<juce::Component> scope = named(*editor, "Trigger-Locked Oscilloscope");
+            expect(scope != nullptr && named(*editor, "Correction Mode") == nullptr);
+            auto* scale = named<juce::ComboBox>(*editor, "UI Scale");
+            auto* advanced = named(*editor, "Manual / Advanced Panel");
+            expect(scale != nullptr && advanced != nullptr);
+            if (!scale || !advanced) return;
+            const float factors[] {0.8f, 0.9f, 1.f, 1.25f, 1.5f, 1.75f};
+            for (int i = 0; i < 6; ++i)
             {
-                strength->setValue (0.37, juce::sendNotificationSync);
-                expectWithinAbsoluteError (processor.apvts.getRawParameterValue ("dynamic_strength")->load(),
-                                           0.37f, 1.0e-5f,
-                                           "Strength control updates the persistent parameter");
+                scale->setSelectedId(i + 1, juce::sendNotificationSync);
+                expectEquals(editor->getWidth(), juce::roundToInt(920 * factors[i]));
+                expectEquals(editor->getHeight(), juce::roundToInt(580 * factors[i]));
+                expect(click(*editor, "Manual / Advanced ▾", true));
+                expect(advanced->isVisible());
+                expectEquals(editor->getHeight(), juce::roundToInt(710 * factors[i]));
+                auto* surface = named(*editor, "KickLock 2");
+                expect(surface != nullptr && surface->getLocalBounds().contains(advanced->getBounds()));
+                for (auto* child : advanced->getChildren())
+                    expect(advanced->getLocalBounds().contains(child->getBounds()));
+                expect(click(*editor, "Manual / Advanced ▾", true));
+                expect(!advanced->isVisible());
             }
-
-            juce::MemoryBlock state;
-            processor.getStateInformation (state);
-            setParameterValue (processor, "correction_mode", 0.0f);
-            setParameterValue (processor, "dynamic_strength", 1.0f);
-            processor.setStateInformation (state.getData(), (int) state.getSize());
-            expectWithinAbsoluteError (processor.apvts.getRawParameterValue ("correction_mode")->load(), 1.0f, 1.0e-5f,
-                                       "Dynamic mode restores from persistent state");
-            expectWithinAbsoluteError (processor.apvts.getRawParameterValue ("dynamic_strength")->load(), 0.37f, 1.0e-5f,
-                                       "Strength restores from persistent state");
+            expect(click(*editor, "Dark"));
+            expectEquals(int(p.getLightTheme()), (pass + 1) % 2);
+            editor.reset();
+            expect(scope == nullptr, "No child survives editor destruction");
         }
+        p.setNegativeVZoom(true);
+        p.setShowGhost(false);
+        p.setShowSum(true);
+        juce::MemoryBlock state;
+        p.getStateInformation(state);
+        KickLockAudioProcessor restored;
+        restored.setStateInformation(state.getData(), int(state.getSize()));
+        expect(restored.getLightTheme() && restored.getUiScale() == 1.75f
+            && restored.getNegativeVZoom() && !restored.getShowGhost() && restored.getShowSum());
+    }
 
-        beginTest ("State selection is isolated to the selected State model");
+    void controls()
+    {
+        beginTest("APVTS segments, presets, compare and copy, marker gestures, undo/redo, bypass");
+        KickLockAudioProcessor p;
+        p.prepareToPlay(48000, 256);
+        std::unique_ptr<juce::AudioProcessorEditor> editor(p.createEditor());
+        auto* factory = named<juce::ComboBox>(*editor, "Factory Preset");
+        auto* scope = named<kicklock::ui::v2::ScopeView>(*editor, "Trigger-Locked Oscilloscope");
+        expect(factory && scope);
+        if (!factory || !scope) return;
+        expectEquals(factory->getNumItems(), 6);
+        factory->setSelectedId(5, juce::sendNotificationSync);
+        expectEquals(get(p, "v2_latency_mode"), 2.f);
+        expect(click(*editor, "STUDIO 96ms"));
+        expectEquals(get(p, "v2_latency_mode"), 0.f);
+        expect(click(*editor, "FOLLOW"));
+        expectEquals(get(p, "v2_align_mode"), 1.f);
+        expect(click(*editor, "SUB-TAPER"));
+        expectEquals(get(p, "v2_rotation_mode"), 1.f);
+        expect(click(*editor, "STATIC"));
+        expect(named(*editor, "Auto Align Once")->isVisible());
+        expect(click(*editor, "Auto Align Once"));
+        expect(click(*editor, "Bypass", true));
+        expectEquals(get(p, "v2_bypass"), 1.f);
+        expect(click(*editor, "Bypass", true));
+        expectEquals(get(p, "v2_bypass"), 0.f);
+        expect(click(*editor, "Ghost", true));
+        expect(click(*editor, "Sum", true));
+        expect(click(*editor, "Neg vZoom", true));
+        expect(!p.getShowGhost() && p.getShowSum() && p.getNegativeVZoom());
+        set(p, "v2_manual_phase_deg", 40);
+        expect(click(*editor, "B"));
+        set(p, "v2_manual_phase_deg", -30);
+        expect(click(*editor, "A"));
+        expectEquals(get(p, "v2_manual_phase_deg"), 40.f);
+        expect(click(*editor, "Copy") && click(*editor, "B"));
+        expectEquals(get(p, "v2_manual_phase_deg"), 40.f);
+        set(p, "v2_optimize_at_sync", 0);
+        set(p, "v2_optimize_at_ms", 36);
+        p.apvts.copyState();
+        p.getUndoManager().clearUndoHistory();
+        const juce::Point<float> from(scope->markerX(), scope->plotBounds().getCentreY());
+        const auto to = from + juce::Point<float>(97, 0);
+        scope->mouseDown(mouse(*scope, from, from, true));
+        scope->mouseDrag(mouse(*scope, to, from, true, true));
+        scope->mouseUp(mouse(*scope, to, from, false, true));
+        const auto moved = get(p, "v2_optimize_at_ms");
+        expect(moved > 47 && moved < 52, "Optimize marker drag writes APVTS");
+        expect(click(*editor, "Undo"));
+        expectWithinAbsoluteError(get(p, "v2_optimize_at_ms"), 36.f, 0.01f);
+        expect(click(*editor, "Redo"));
+        expectWithinAbsoluteError(get(p, "v2_optimize_at_ms"), moved, 0.01f);
+        auto* opt = named<juce::Slider>(*editor, "Optimize At");
+        expect(opt != nullptr && std::abs(opt->getValue() - moved) < 0.01);
+    }
+
+    void liveScope()
+    {
+        beginTest("VBlank throttle, live processor TripleBuffer, and Freeze");
+        KickLockAudioProcessor p;
+        p.setRateAndBufferSizeDetails(48000, 256);
+        p.prepareToPlay(48000, 256);
+        KickLockAudioProcessorEditor editor(p);
+        auto* scope = named<kicklock::ui::v2::ScopeView>(editor, "Trigger-Locked Oscilloscope");
+        expect(scope != nullptr);
+        if (!scope) return;
+        juce::AudioBuffer<float> audio(4, 256);
+        juce::MidiBuffer midi;
+        const auto render = [&](int offset)
         {
-            DynamicWorkspace workspace;
-            workspace.setSize (1180, 520);
-            workspace.setModel (dynamicModelWithStates());
-            expectEquals (workspace.getVisibleCardCount(), 2);
-
-            workspace.selectDetailState (101);
-            expectEquals ((int64) workspace.getSelectedDetailStableStateId(), (int64) 101);
-            workspace.selectDetailState (102);
-            expectEquals ((int64) workspace.getSelectedDetailStableStateId(), (int64) 102,
-                          "selection moves to the intended State rather than mutating a global selection");
-            workspace.selectDetailState (102);
-            expectEquals ((int64) workspace.getSelectedDetailStableStateId(), (int64) 0,
-                          "selecting the same State only clears inspector selection");
-        }
-
-        beginTest ("Repeated editor open-close and supported resizes are safe");
-        {
-            KickLockAudioProcessor processor;
-            processor.prepareToPlay (48000.0, 256);
-            for (int iteration = 0; iteration < 50; ++iteration)
+            for (int i = offset; i < offset + 120 * 256; i += 256)
             {
-                std::unique_ptr<juce::AudioProcessorEditor> editor (processor.createEditor());
-                expect (editor != nullptr, "editor opens in cycle " + juce::String (iteration));
-                if (editor == nullptr)
-                    break;
-
-                editor->setSize (900 + (iteration % 4) * 200, 680 + (iteration % 3) * 120);
-                expectGreaterOrEqual (editor->getWidth(), 900);
-                expectGreaterOrEqual (editor->getHeight(), 680);
-                setParameterValue (processor, "correction_mode", (iteration & 1) != 0 ? 1.0f : 0.0f);
+                for (int j = 0; j < 256; ++j)
+                {
+                    const float b = float(0.45 * std::sin(kTwoPi * 55 * (i + j) / 48000));
+                    const double t = ((i + j) % 12000) / 48000.0;
+                    const float k = float(std::exp(-t * 43) * std::sin(kTwoPi * 58 * t));
+                    audio.setSample(0, j, b); audio.setSample(1, j, b);
+                    audio.setSample(2, j, k); audio.setSample(3, j, k);
+                }
+                p.processBlock(audio, midi);
             }
-        }
+        };
+        render(0);
+        expect(editor.updateTelemetry(1.0));
+        expect(!editor.updateTelemetry(1.016) && editor.updateTelemetry(1.017));
+        const auto beforeFreeze = scope->displayedSequence();
+        expect(beforeFreeze > 0, "Audio thread published a frame consumed by the UI");
+        const auto painted = editor.createComponentSnapshot(editor.getLocalBounds());
+        expect(painted.isValid());
+        expect(click(editor, "Freeze", true));
+        render(120 * 256);
+        expect(editor.updateTelemetry(2.0));
+        expect(scope->displayedSequence() == beforeFreeze);
+        expect(click(editor, "Freeze", true));
+        expect(scope->displayedSequence() > beforeFreeze, "The latest frame becomes visible without waiting for more audio");
+        render(240 * 256);
+        expect(editor.updateTelemetry(3.0));
+        expect(scope->displayedSequence() > beforeFreeze);
+        p.releaseResources();
+    }
+
+    void screenshots()
+    {
+        beginTest("Three reproducible native JUCE component snapshots");
+        const auto requested = juce::SystemStats::getEnvironmentVariable("KICKLOCK_UI_PREVIEW_DIR", {});
+        if (requested.isEmpty()) return; // CTest sets the destination; ordinary unit-test runs need not write files.
+        const juce::File dir(requested);
+        expect(dir.createDirectory().wasOk());
+        KickLockAudioProcessor p;
+        p.setShowGhost(true);
+        p.setShowSum(true);
+        p.setNegativeVZoom(true);
+        set(p, "v2_duck_mode", 2);
+        set(p, "v2_duck_amount", 58);
+        set(p, "v2_sub_mono_enable", 1);
+        KickLockAudioProcessorEditor editor(p);
+        const auto frame = previewFrame();
+        editor.displayScopeFrame(frame);
+        const auto save = [&](const char* filename, int height)
+        {
+            auto image = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f);
+            expectEquals(image.getWidth(), 920);
+            expectEquals(image.getHeight(), height);
+            expect(image.getPixelAt(58, 82) != image.getPixelAt(90, 225), "Snapshot is not blank");
+            const auto file = dir.getChildFile(filename);
+            juce::FileOutputStream output(file);
+            expect(output.openedOk() && output.setPosition(0) && output.truncate().wasOk());
+            expect(juce::PNGImageFormat().writeImageToStream(image, output));
+            output.flush();
+            expect(file.getSize() > 10000);
+            logMessage("Preview: " + file.getFullPathName());
+        };
+        save("m4-dark-default.png", 580);
+        expect(click(editor, "Dark"));
+        save("m4-light-default.png", 580);
+        expect(click(editor, "Dark"));
+        expect(click(editor, "Manual / Advanced ▾", true));
+        save("m4-dark-advanced.png", 710);
     }
 };
 

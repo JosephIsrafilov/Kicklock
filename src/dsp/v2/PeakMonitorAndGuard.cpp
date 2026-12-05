@@ -10,7 +10,7 @@ float peakDb(float value) noexcept { return 20 * std::log10(std::max(value, 1e-6
 void PeakMonitorAndGuard::prepare(double rate) noexcept
 {
     release = -std::expm1(-1 / (rate * 0.04));
-    gain = {1, 1};
+    gain = 1;
     beginWindow();
 }
 void PeakMonitorAndGuard::beginWindow() noexcept { prePeak = postPeak = 0; }
@@ -22,6 +22,10 @@ void PeakMonitorAndGuard::process(float* bass, const float* dry, int channels, f
     constexpr double ceiling = 0.966050878989813;
     constexpr double span = ceiling - knee;
     const double kickPeak = std::abs(double(kick));
+    // Each channel contributes a maximum safe common bass gain. For a
+    // cancelling channel that already fits inside ±|kick|, any gain in
+    // [0, 1] stays inside that interval (a convex blend with kick alone).
+    double upper = 1;
     for (int ch = 0; ch < channels; ++ch)
     {
         prePeak = std::max(prePeak, std::abs(dry[ch] + kick));
@@ -29,21 +33,17 @@ void PeakMonitorAndGuard::process(float* bass, const float* dry, int channels, f
         const double peak = std::abs(sum);
         if (enabled && peak > kickPeak && peak > knee)
         {
-            const double targetPeak = knee - span * std::expm1(-(peak - knee) / span);
-            // The sign of bass equals the sign of sum in this branch. If the
-            // kick alone is already too loud, never try to cancel it with bass.
+            // The kick is immutable. If it alone exceeds the soft limit,
+            // the best feasible bound is the kick's magnitude.
+            const double target = std::max(kickPeak, knee - span * std::expm1(-(peak - knee) / span));
             const double signedKick = std::copysign(1.0, sum) * kick;
-            const double bassMagnitude = std::abs(double(bass[ch]));
-            const double upper = std::clamp((targetPeak - signedKick) / bassMagnitude, 0.0, 1.0);
-            const double lower = std::clamp((-targetPeak - signedKick) / bassMagnitude, 0.0, upper);
-            gain[ch] = std::clamp(std::lerp(gain[ch], upper, release), lower, upper);
-            bass[ch] *= static_cast<float>(gain[ch]);
+            upper = std::min(upper, std::clamp((target - signedKick) / std::abs(double(bass[ch])), 0.0, 1.0));
         }
-        else
-        {
-            // Never attenuate bass that is silent or reducing the kick peak.
-            gain[ch] = enabled ? std::lerp(gain[ch], 1.0, release) : 1.0;
-        }
+    }
+    gain = enabled ? std::min(upper, std::lerp(gain, 1.0, release)) : 1.0;
+    for (int ch = 0; ch < channels; ++ch)
+    {
+        bass[ch] *= static_cast<float>(gain);
         postPeak = std::max(postPeak, std::abs(bass[ch] + kick));
     }
 }

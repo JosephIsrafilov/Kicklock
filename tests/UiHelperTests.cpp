@@ -1,5 +1,5 @@
 #include "TestCommon.h"
-#include "PluginEditor.h"
+#include "ui/LegacyModeSelector.h"
 #include "NoteLearnAccumulator.h"
 #include "util/SpectrumFifo.h"
 

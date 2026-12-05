@@ -324,7 +324,7 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
     {
         capturing = true;
         onsetDelay = -1;
-        constexpr int pre = 45;
+        constexpr int pre = kScopePreTriggerSamples;
         captureWrite = 0;
         for (int n = 0; n < pre; ++n)
         {
@@ -359,7 +359,7 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
         if (captureWrite == kScopeSamples)
         {
             capturing = false;
-            publishScope(present);
+            publishScope(present, true);
         }
     }
     else if (scopeTicks >= kScopeSamples)
@@ -373,11 +373,11 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
             capture.duckGain[n] = sample.gain;
             capture.sum[n] = sample.wet + sample.kick;
         }
-        publishScope(present);
+        publishScope(present, false);
     }
 }
 
-void ProcessorChain::publishScope(bool present) noexcept
+void ProcessorChain::publishScope(bool present, bool triggerLocked) noexcept
 {
     const auto& telemetry = engines[mode].getTelemetry();
     capture.thetaDeg = static_cast<float>(telemetry.angleRadians * 180 / detail::pi);
@@ -387,6 +387,7 @@ void ProcessorChain::publishScope(bool present) noexcept
     capture.optimizeAtMs = static_cast<float>(MusicalTime::milliseconds(
         static_cast<MusicalTime::Unit>(choiceIndex(controls[OptimizeSync], 9)), controls[Optimize], tempo));
     capture.windowMs = 115;
+    capture.triggerLocked = triggerLocked;
     capture.sidechainPresent = present;
     capture.bypassed = forcedBypass || controls[Bypass] > 0.5f;
     capture.overZeroDb = peak.overZeroDb();

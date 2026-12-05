@@ -61,6 +61,9 @@ target_sources(KickLock
         src/PluginProcessor.cpp
         src/PluginProcessorV2.cpp
         src/PluginEditor.cpp
+        src/ui/v2/KickLockV2LookAndFeel.cpp
+        src/ui/v2/ScopeView.cpp
+        src/ui/v2/TelemetryStrip.cpp
         src/ui/DynamicWorkspace.cpp
         src/ui/DynamicStateInspector.cpp
         src/ui/DynamicFocusStatus.cpp

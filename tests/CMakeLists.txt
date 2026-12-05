@@ -245,6 +245,8 @@ endif()
 add_test(NAME KickLockAudioSmokeTests COMMAND KickLockAudioSmokeTests)
 add_test(NAME KickLockAudioAcceptanceTests COMMAND KickLockAudioAcceptanceTests)
 add_test(NAME KickLockGuiAcceptanceTests COMMAND KickLockGuiAcceptanceTests)
+set_tests_properties(KickLockGuiAcceptanceTests PROPERTIES
+    ENVIRONMENT "KICKLOCK_UI_PREVIEW_DIR=${CMAKE_BINARY_DIR}/ui-preview")
 
 # State input is supplied by arbitrary hosts and project files. Keep malformed
 # input coverage in its own deterministic executable so its seed and failure

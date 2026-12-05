@@ -1440,7 +1440,8 @@ void testPostChain()
     }
     bass = -0.12f;
     guard.process(&bass, &dry, 1, 1.0f, true);
-    check(bass == -0.12f, "PeakGuard leaves peak-reducing bass untouched");
+    check(bass <= 0 && std::abs(bass + 1.f) <= 1.f, "PeakGuard cannot worsen an opposing sum above the kick");
+    guard.prepare(fs);
     bass = 0.12f;
     guard.process(&bass, &dry, 1, 0.1f, true);
     check(bass == 0.12f, "PeakGuard leaves quiet sums untouched");
@@ -1464,6 +1465,43 @@ void testPostChain()
               << " SubMono_50_dB=" << side50 << " SubMono_500_dB=" << side500
               << " Mid_error=" << maxMidError << " PeakGuard_dBFS=" << guarded
               << " bypass_HF_dBFS=" << clickLevel << '\n';
+}
+
+void testLinkedPeakGuardRelease()
+{
+    PeakMonitorAndGuard guard;
+    guard.prepare(fs);
+    constexpr double knee = 0.707945784384138;
+    double previousGain = 1, largestKneeStep = 0, largestStereoError = 0;
+    float previousSum = 0;
+    int crossings = 0;
+    for (int n = 0; n < 48000; ++n)
+    {
+        const float x = float(0.7 * std::sin(2 * pi * 55 * n / fs));
+        const float dry[] {x, 0.5f * x};
+        float bass[] {dry[0], dry[1]};
+        guard.process(bass, dry, 2, x, true);
+        const double gain = x != 0 ? double(bass[0]) / x : previousGain;
+        const float preSum = std::abs(2 * x);
+        if (previousSum > knee && preSum <= knee)
+        {
+            ++crossings;
+            largestKneeStep = std::max(largestKneeStep, std::abs(gain - previousGain));
+        }
+        largestStereoError = std::max(largestStereoError, std::abs(double(bass[0]) * 0.5 - bass[1]));
+        previousGain = gain;
+        previousSum = preSum;
+    }
+    const float peak = guard.sumPeakDb();
+    const float dry[] {0, 0};
+    float silent[] {0, 0};
+    guard.process(silent, dry, 2, 1.1f, true);
+    check(crossings == 110 && largestKneeStep < 0.000522 && largestStereoError == 0
+          && peak <= -0.3 && silent[0] == 0 && silent[1] == 0,
+          "linked PeakGuard has a continuous 40 ms knee release, bounded sum and zero leakage");
+    std::cout << "M4 PeakGuard knee_crossings=" << crossings << " max_gain_step=" << largestKneeStep
+              << " stereo_link_error=" << largestStereoError << " peak_dBFS=" << peak
+              << " silent=" << silent[0] << '/' << silent[1] << '\n';
 }
 
 void testTripleBuffer()
@@ -1921,6 +1959,7 @@ int main(int argc, char** argv)
     testEngineTimingAndRealtime();
     testSawHarmonicAndStereo();
     testPostChain();
+    testLinkedPeakGuardRelease();
     testTripleBuffer();
     testProcessorIntegration();
     testChoiceAndManualCrossover();
