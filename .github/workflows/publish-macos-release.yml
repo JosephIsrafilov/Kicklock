@@ -1,385 +1,43 @@
-name: Publish KickLock v2.0.0 Release
-
-on:
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing final Git tag to build and publish
-        required: true
-        default: v2.0.0
-        type: string
-
+name: Publish verified unsigned KickLock 2.0.0
+on: workflow_dispatch
 permissions:
+  actions: read
   contents: write
-
 jobs:
-  preflight:
-    name: Signing and tag preflight
-    runs-on: ubuntu-latest
-    outputs:
-      signing_ready: ${{ steps.check.outputs.signing_ready }}
-    steps:
-      - id: check
-        name: Check required release secrets
-        shell: bash
-        env:
-          TAG: ${{ inputs.tag }}
-          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
-        run: |
-          set -euo pipefail
-          test "$TAG" = "v2.0.0"
-          missing=()
-          for name in \
-            WINDOWS_CERTIFICATE_PFX \
-            WINDOWS_CERTIFICATE_PASSWORD \
-            MACOS_CERTIFICATE_P12 \
-            MACOS_CERTIFICATE_PASSWORD \
-            APPLE_SIGNING_IDENTITY \
-            APPLE_API_KEY_ID \
-            APPLE_API_ISSUER_ID \
-            APPLE_API_PRIVATE_KEY; do
-            if [[ -z "${!name}" ]]; then
-              missing+=("$name")
-            fi
-          done
-
-          if ((${#missing[@]} == 0)); then
-            echo "signing_ready=true" >> "$GITHUB_OUTPUT"
-            echo "All required signing secrets are present."
-          else
-            echo "signing_ready=false" >> "$GITHUB_OUTPUT"
-            echo "Signing is unavailable; final GitHub Release publication will be skipped."
-            echo "Missing secret names: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-  windows:
-    name: Windows x64 VST3 internal build and signing
-    needs: preflight
-    runs-on: windows-latest
-    env:
-      TAG: ${{ inputs.tag }}
-      SIGNING_READY: ${{ needs.preflight.outputs.signing_ready }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag }}
-          fetch-depth: 0
-
-      - name: Verify exact clean tagged source
-        shell: pwsh
-        run: |
-          if ($env:TAG -ne 'v2.0.0') { throw "This workflow only publishes v2.0.0." }
-          $tagRef = "$($env:TAG)^{commit}"
-          $head = (git rev-parse HEAD).Trim()
-          $tagCommit = (git rev-parse $tagRef).Trim()
-          if ($head -ne $tagCommit) { throw "HEAD does not exactly match $env:TAG." }
-          $dirty = git status --porcelain
-          if ($dirty) { throw "Tagged checkout is not clean." }
-          git diff-tree --check $tagCommit
-
-      - name: Configure and build approved release targets
-        shell: cmd
-        run: |
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
-          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DKICKLOCK_ENABLE_PLUGINVAL=ON
-          cmake --build build-release --config Release --parallel 4
-
-      - name: Run approved tests and pluginval strictness 10
-        shell: pwsh
-        run: |
-          ctest --test-dir build-release -C Release --output-on-failure --no-tests=error
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Verify Windows VST3 bundle and 2.0.0 host metadata
-        shell: pwsh
-        run: |
-          $bundle = 'build-release/KickLock_artefacts/Release/VST3/KickLock.vst3'
-          $module = Join-Path $bundle 'Contents/x86_64-win/KickLock.vst3'
-          if (-not (Test-Path -LiteralPath $bundle -PathType Container)) { throw "Missing VST3 bundle: $bundle" }
-          if (-not (Test-Path -LiteralPath $module) -or (Get-Item -LiteralPath $module).Length -le 0) { throw "Missing VST3 module: $module" }
-
-      - name: Import certificate, sign, and verify Authenticode
-        if: needs.preflight.outputs.signing_ready == 'true'
-        shell: pwsh
-        env:
-          WINDOWS_CERTIFICATE_PFX: ${{ secrets.WINDOWS_CERTIFICATE_PFX }}
-          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
-        run: |
-          $module = 'build-release/KickLock_artefacts/Release/VST3/KickLock.vst3/Contents/x86_64-win/KickLock.vst3'
-          $pfx = Join-Path $env:RUNNER_TEMP 'kicklock-signing.pfx'
-          $encoded = ($env:WINDOWS_CERTIFICATE_PFX -replace '\s', '')
-          try { $bytes = [Convert]::FromBase64String($encoded) }
-          catch { throw 'WINDOWS_CERTIFICATE_PFX must be base64 encoded.' }
-          [IO.File]::WriteAllBytes($pfx, $bytes)
-          $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
-          if (-not $signtool) {
-            $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-            $signtool = (& $vswhere -latest -products * -find 'Windows Kits/10/bin/*/x64/signtool.exe' | Select-Object -First 1)
-          }
-          if (-not $signtool) { throw 'signtool.exe was not found.' }
-          & $signtool sign /fd SHA256 /td SHA256 /tr 'http://timestamp.digicert.com' /f $pfx /p $env:WINDOWS_CERTIFICATE_PASSWORD $module
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $signtool verify /pa /all $module
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Package signed Windows VST3
-        if: needs.preflight.outputs.signing_ready == 'true'
-        shell: pwsh
-        run: |
-          $stage = Join-Path $env:RUNNER_TEMP 'kicklock-windows-release-package'
-          Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item -LiteralPath 'build-release/KickLock_artefacts/Release/VST3/KickLock.vst3' -Destination (Join-Path $stage 'KickLock.vst3') -Recurse
-          Copy-Item -LiteralPath 'README.md', 'CHANGELOG.md' -Destination $stage
-          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "KickLock-$env:TAG-windows-x64-vst3.zip"
-
-      - name: Upload signed Windows release asset
-        if: needs.preflight.outputs.signing_ready == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-release-assets
-          path: KickLock-v2.0.0-windows-x64-vst3.zip
-          if-no-files-found: error
-
-      - name: Upload internal unsigned Windows bundle
-        if: needs.preflight.outputs.signing_ready != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-internal-unsigned
-          path: |
-            build-release/KickLock_artefacts/Release/VST3/KickLock.vst3
-            README.md
-            CHANGELOG.md
-          if-no-files-found: error
-
-  macos:
-    name: macOS universal VST3/AU internal build and signing
-    needs: preflight
-    runs-on: macos-15
-    env:
-      TAG: ${{ inputs.tag }}
-      SIGNING_READY: ${{ needs.preflight.outputs.signing_ready }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag }}
-          fetch-depth: 0
-
-      - name: Verify exact clean tagged source
-        run: |
-          set -euo pipefail
-          test "$TAG" = "v2.0.0"
-          test "$(git rev-parse HEAD)" = "$(git rev-parse "$TAG^{commit}")"
-          test -z "$(git status --porcelain)"
-          git diff-tree --check "$(git rev-parse HEAD)"
-
-      - name: Configure and build approved universal release targets
-        run: |
-          set -euo pipefail
-          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DKICKLOCK_ENABLE_PLUGINVAL=ON
-          cmake --build build-release --config Release --parallel 4
-
-      - name: Run all CTest suites and verify universal bundles
-        run: |
-          set -euo pipefail
-          ctest --test-dir build-release -C Release --output-on-failure --no-tests=error
-
-          vst3="build-release/KickLock_artefacts/Release/VST3/KickLock.vst3"
-          au="build-release/KickLock_artefacts/Release/AU/KickLock.component"
-          test -d "$vst3" && test -d "$au"
-          for binary in "$vst3/Contents/MacOS/KickLock" "$au/Contents/MacOS/KickLock"; do
-            test -f "$binary"
-            lipo -archs "$binary" | grep -qw arm64
-            lipo -archs "$binary" | grep -qw x86_64
-          done
-
-      - name: Import Developer ID certificate and sign bundles
-        if: needs.preflight.outputs.signing_ready == 'true'
-        env:
-          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: |
-          set -euo pipefail
-          p12="$RUNNER_TEMP/kicklock-signing.p12"
-          printf '%s' "$MACOS_CERTIFICATE_P12" | python3 -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode(sys.stdin.read()))' > "$p12"
-          keychain="$RUNNER_TEMP/kicklock-signing.keychain-db"
-          keychain_password="$(openssl rand -hex 16)"
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
-          security list-keychains -d user -s "$keychain"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
-
-          vst3="build-release/KickLock_artefacts/Release/VST3/KickLock.vst3"
-          au="build-release/KickLock_artefacts/Release/AU/KickLock.component"
-          codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$vst3"
-          codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$au"
-          codesign --verify --deep --strict --verbose=2 "$vst3"
-          codesign --verify --deep --strict --verbose=2 "$au"
-
-          payload="$RUNNER_TEMP/kicklock-notary-payload"
-          rm -rf "$payload"
-          mkdir -p "$payload"
-          ditto "$vst3" "$payload/KickLock.vst3"
-          ditto "$au" "$payload/KickLock.component"
-          notary_zip="$RUNNER_TEMP/KickLock-v2.0.0-notary.zip"
-          ditto -c -k --sequesterRsrc --keepParent "$payload" "$notary_zip"
-          api_key="$RUNNER_TEMP/kicklock-api-key.p8"
-          printf '%s' "$APPLE_API_PRIVATE_KEY" > "$api_key"
-          chmod 600 "$api_key"
-          submission="$(xcrun notarytool submit "$notary_zip" --key "$api_key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" --wait --output-format json)"
-          status="$(printf '%s' "$submission" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status", ""))')"
-          test "$status" = "Accepted"
-
-          xcrun stapler staple "$vst3"
-          xcrun stapler staple "$au"
-          xcrun stapler validate "$vst3"
-          xcrun stapler validate "$au"
-          codesign --verify --deep --strict --verbose=2 "$vst3"
-          codesign --verify --deep --strict --verbose=2 "$au"
-
-      - name: Run macOS auval against the validated AU
-        run: |
-          set -euo pipefail
-          au="build-release/KickLock_artefacts/Release/AU/KickLock.component"
-          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
-          rm -rf "$HOME/Library/Audio/Plug-Ins/Components/KickLock.component"
-          ditto "$au" "$HOME/Library/Audio/Plug-Ins/Components/KickLock.component"
-          killall -9 AudioComponentRegistrar || true
-          sleep 2
-          auval -v aufx Klck Oskl
-
-      - name: Package signed macOS VST3 and AU
-        if: needs.preflight.outputs.signing_ready == 'true'
-        run: |
-          set -euo pipefail
-          vst_stage="$RUNNER_TEMP/KickLock-Mac-VST3"
-          au_stage="$RUNNER_TEMP/KickLock-Mac-AU"
-          rm -rf "$vst_stage" "$au_stage"
-          mkdir -p "$vst_stage" "$au_stage"
-          ditto "build-release/KickLock_artefacts/Release/VST3/KickLock.vst3" "$vst_stage/KickLock.vst3"
-          ditto "build-release/KickLock_artefacts/Release/AU/KickLock.component" "$au_stage/KickLock.component"
-          cp README.md CHANGELOG.md "$vst_stage/"
-          cp README.md CHANGELOG.md "$au_stage/"
-          ditto -c -k --sequesterRsrc --keepParent \
-            "$vst_stage" \
-            "KickLock-v2.0.0-macos-universal-vst3.zip"
-          ditto -c -k --sequesterRsrc --keepParent \
-            "$au_stage" \
-            "KickLock-v2.0.0-macos-universal-au.zip"
-
-      - name: Upload signed macOS release assets
-        if: needs.preflight.outputs.signing_ready == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-release-assets
-          path: |
-            KickLock-v2.0.0-macos-universal-vst3.zip
-            KickLock-v2.0.0-macos-universal-au.zip
-          if-no-files-found: error
-
-      - name: Upload internal unsigned macOS bundles
-        if: needs.preflight.outputs.signing_ready != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-internal-unsigned
-          path: |
-            build-release/KickLock_artefacts/Release/VST3/KickLock.vst3
-            build-release/KickLock_artefacts/Release/AU/KickLock.component
-            README.md
-            CHANGELOG.md
-          if-no-files-found: error
-
-  linux:
-    name: Linux x64 VST3 build and validation
-    needs: preflight
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag }}
-          fetch-depth: 0
-      - name: Verify exact clean tagged source
-        env:
-          TAG: ${{ inputs.tag }}
-        run: |
-          set -euo pipefail
-          test "$TAG" = "v2.0.0"
-          test "$(git rev-parse HEAD)" = "$(git rev-parse "$TAG^{commit}")"
-          test -z "$(git status --porcelain)"
-          git diff-tree --check HEAD
-      - name: Install JUCE build and headless UI dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build libasound2-dev libfreetype6-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libgl1-mesa-dev xvfb xauth
-      - name: Build and validate Linux VST3
-        run: |
-          set -euo pipefail
-          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DKICKLOCK_ENABLE_PLUGINVAL=ON
-          cmake --build build-release --config Release --parallel 4
-          xvfb-run -a ctest --test-dir build-release -C Release --output-on-failure --no-tests=error
-          bash scripts/package-linux-vst3.sh build-release KickLock-v2.0.0-linux-x64-vst3.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-release-assets
-          path: KickLock-v2.0.0-linux-x64-vst3.zip
-          if-no-files-found: error
-
   publish:
-    name: Publish signed GitHub Release
-    needs: [preflight, windows, macos, linux]
-    if: ${{ needs.preflight.outputs.signing_ready == 'true' && needs.windows.result == 'success' && needs.macos.result == 'success' && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
-          fetch-depth: 0
-
-      - name: Verify exact clean tagged source
+          ref: v2.0.0
+      - name: Publish checked packages from the release commit
+        shell: bash
         run: |
           set -euo pipefail
-          test "$TAG" = "v2.0.0"
-          test "$(git rev-parse HEAD)" = "$(git rev-parse "$TAG^{commit}")"
-          test -z "$(git status --porcelain)"
+          sha=d27a99b4138ec61f73955ccd9b7ba1b0d375c37c
+          test "$(git rev-parse HEAD)" = "$sha"
+          for run in 47602561069 47602564926; do
+            test "$(gh run view "$run" --json headSha,conclusion --jq '.headSha + " " + .conclusion')" = "$sha success"
+          done
+          gh run download 47602561069 --dir ci
+          gh run download 47602564926 --name linux-release-assets --dir release-linux
+          mkdir assets
+          cp ci/KickLock-Windows/KickLock-Windows-VST3.zip assets/KickLock-v2.0.0-windows-x64-vst3.zip
+          cp ci/KickLock-Mac/KickLock-Mac-VST3.zip assets/KickLock-v2.0.0-macos-universal-vst3.zip
+          cp ci/KickLock-Mac/KickLock-Mac-AU.zip assets/KickLock-v2.0.0-macos-universal-au.zip
+          cp release-linux/KickLock-v2.0.0-linux-x64-vst3.zip assets/
+          for file in assets/*.zip; do unzip -tq "$file"; done
+          cat > release-notes.md <<'EOF'
+          **Unsigned release.** The Windows VST3 is not Authenticode-signed. The macOS VST3 and AU do not have a Developer ID signature or Apple notarization.
 
-      - uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
+          Packages are Windows x64 VST3, Linux x64 VST3, macOS Universal VST3 and macOS Universal AU (Apple Silicon and Intel).
 
-      - name: Extract only the 2.0.0 changelog section
-        run: |
-          set -euo pipefail
-          awk '
-            /^## \[2\.0\.0\]/ { in_section=1 }
-            in_section && /^## \[/ && !/^## \[2\.0\.0\]/ { exit }
-            in_section { print }
-          ' CHANGELOG.md > release-notes.md
-          test -s release-notes.md
-          ! grep -Eq '^## \[(Unreleased|0\.4\.0|0\.3\.1|0\.2\.)' release-notes.md
+          The tagged code passed the full CTest suite and pluginval strictness 10 on Windows, Linux and macOS. The macOS AU also passed auval.
 
-      - name: Publish all verified release packages together
-        run: |
-          set -euo pipefail
-          assets=(
-            release-assets/KickLock-v2.0.0-windows-x64-vst3.zip
-            release-assets/KickLock-v2.0.0-macos-universal-vst3.zip
-            release-assets/KickLock-v2.0.0-macos-universal-au.zip
-            release-assets/KickLock-v2.0.0-linux-x64-vst3.zip
-          )
-          for asset in "${assets[@]}"; do test -s "$asset"; done
-          gh release create "$TAG" "${assets[@]}" --verify-tag \
-            --title "KickLock $TAG" --notes-file release-notes.md --latest
+          EOF
+          awk '/^## \[2\.0\.0\]/ { active=1 } active && /^## \[/ && !/^## \[2\.0\.0\]/ { exit } active {print}' CHANGELOG.md >> release-notes.md
+          grep -Fqx '## [2.0.0]' release-notes.md
+          gh release create v2.0.0 assets/*.zip --verify-tag --title 'KickLock v2.0.0 (unsigned)' --notes-file release-notes.md --latest
+          gh release view v2.0.0 --json isDraft,isPrerelease,assets,url --jq 'select(.isDraft == false and .isPrerelease == false and (.assets | length == 4)) | .url' | grep -F '/releases/tag/v2.0.0'
