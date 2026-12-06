@@ -132,7 +132,7 @@ void ScopeView::paint(juce::Graphics& g)
     if (duckMode != 0) legend(331, p.duck, "DUCK GAIN", 74);
     legend(584, p.add, "ADDITION", 72);
     legend(675, p.clash, "CANCELLATION", 96);
-    text(g, "dBFS", {10, 47, 41, 16}, p.muted, 10.f);
+    text(g, "dBFS", {10, 51, 41, 16}, p.muted, 10.f);
 
     g.setColour(p.background);
     g.fillRect(plot);

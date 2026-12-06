@@ -9,24 +9,6 @@
 #include <future>
 #include <vector>
 
-// =============================================================================
-// AudioStressTests: the long-running sample-rate x block-size matrix, plus
-// variable block-size sequences. NOT part of the default ctest run or the fast
-// checkpoint suite (see tests/CMakeLists.txt) - run explicitly.
-//
-// Uses the proven corrective map (real State selection/crossfade engaged) on
-// one representative fixture rather than the full 11-case matrix at every
-// rate/block-size combination: real async Learn per combination across 4 rates
-// x 6 block sizes would be prohibitively slow for a suite meant to be run
-// somewhat regularly, and Learn-path correctness is already covered by
-// AudioAcceptanceTests at 48 kHz. This suite's job is exclusively DSP/selector
-// robustness (finite output, bounded level, click-free selection/crossfades,
-// deterministic decisions) across the full rate/block-size breadth, plus
-// variable-block-size partitioning stability.
-//
-// This is offline real-audio-path robustness testing, not real-DAW validation.
-// =============================================================================
-
 class AudioStressTests : public juce::UnitTest
 {
 public:
@@ -67,7 +49,7 @@ private:
         return (float) std::abs (sum / (double) samples.size());
     }
 
-    void assertReleaseStressContract (const RenderResult& render, const juce::String& label)
+    void assertReleaseStressContract (const RenderResult& render, const TransportPlan& plan, const juce::String& label)
     {
         expect (AudioMetrics::allFinite (render.output), label + ": finite output");
         expect (! hasSubnormalSample (render.output), label + ": no subnormal output samples");
@@ -75,7 +57,7 @@ private:
                         label + ": bounded output level");
         expectLessThan (absoluteMean (render.output), kMaximumAbsoluteDc,
                         label + ": no unexpected DC offset");
-        expectLessThan (AudioSuite::worstBoundaryTransitionScore (render), kMaximumTransitionScore,
+        expectLessThan (AudioSuite::worstBoundaryTransitionScore (render, plan), kMaximumTransitionScore,
                         label + ": crossfades stay click-safe");
         expectGreaterThan (render.realtimeFactor(), kMinimumRealtimeFactor,
                            label + ": processing remains faster than real time");
@@ -96,136 +78,77 @@ private:
                 cfg.sampleRate = rate;
                 cfg.blockSize = blockSize;
 
-                AudioTestHarness harness (*this, cfg);
+                AudioTestHarness harness (cfg);
                 const auto fx = harness.resolveFixture ("repeatable_multi_note");
                 expect (! fx.bass.empty(), "fixture resolves at this sample rate");
                 if (fx.bass.empty())
                     continue;
 
-                const auto map = AudioTestHarness::buildProvenCorrectiveMap (rate);
-                KickLockAudioProcessor proc;
-                harness.prepareProcessor (proc);
-                expect (harness.applyMapDirect (proc, map), "corrective map applied");
-
-                const auto r = harness.render (proc, fx, harness.planLinear (fx));
-                const auto label = "sr=" + juce::String (rate, 0) + " block=" + juce::String (blockSize);
-                assertReleaseStressContract (r, label);
-
-                logMessage ("  stateBlocks=" + juce::String (AudioMetrics::matchedPersistentBlockCount (r.timeline))
-                            + " worstTransition=" + juce::String (AudioSuite::worstBoundaryTransitionScore (r), 2)
-                            + " rt=" + juce::String (r.realtimeFactor(), 0) + "x");
+                const auto plan = harness.planLinear (fx);
+                const auto r = AudioSuite::render (harness, fx, plan);
+                assertReleaseStressContract (r, plan, juce::String (fx.name));
+                expectEquals (r.latency, (int) std::lround (rate * 0.096));
+                expect (! r.frames.empty() && AudioSuite::lastHit (r.frames.back()) > 0);
+                logMessage ("  realtime=" + juce::String (r.realtimeFactor(), 1) + "x");
             }
         }
     }
 
     void variableBlockSizeSequence()
     {
-        beginTest ("Stress: variable block-size sequence stays finite and click-safe (block partitioning invariance)");
-
+        beginTest ("Variable block sizes preserve the exact waveform and hit sequence");
         AudioHarnessConfig cfg;
-        cfg.sampleRate = 48000.0;
         cfg.blockSizeSequence = { 32, 64, 128, 256, 512, 1024, 2048 };
-        cfg.blockSize = 512; // used only for Learn-side feed; irrelevant here (no Learn)
-
-        AudioTestHarness harness (*this, cfg);
-        const auto fx = harness.resolveFixture ("repeatable_multi_note");
-        const auto map = AudioTestHarness::buildProvenCorrectiveMap (cfg.sampleRate);
-
-        KickLockAudioProcessor proc;
-        harness.prepareProcessor (proc);
-        expect (harness.applyMapDirect (proc, map));
-        const auto r = harness.render (proc, fx, harness.planLinear (fx));
-
-        assertReleaseStressContract (r, "variable legal block-size sequence");
-        expectGreaterThan (AudioMetrics::matchedPersistentBlockCount (r.timeline), 0,
-                           "State branches still engage under variable block partitioning");
-
-        // Same input rendered again with a FIXED block size: the set of
-        // resolved decisions (which identities ever get selected) should match,
-        // proving block partitioning doesn't change what the selector decides,
-        // even though exact block boundaries (and therefore per-block timeline
-        // rows) differ.
-        AudioHarnessConfig fixedCfg = cfg;
-        fixedCfg.blockSizeSequence.clear();
-        fixedCfg.blockSize = 256;
-        AudioTestHarness fixedHarness (*this, fixedCfg);
-        KickLockAudioProcessor proc2;
-        fixedHarness.prepareProcessor (proc2);
-        expect (fixedHarness.applyMapDirect (proc2, map));
-        const auto r2 = fixedHarness.render (proc2, fx, fixedHarness.planLinear (fx));
-
-        std::vector<uint64_t> idsVariable, idsFixed;
-        for (const auto& e : r.timeline) if (e.selectedSemanticStateId != 0) idsVariable.push_back (e.selectedSemanticStateId);
-        for (const auto& e : r2.timeline) if (e.selectedSemanticStateId != 0) idsFixed.push_back (e.selectedSemanticStateId);
-        std::sort (idsVariable.begin(), idsVariable.end()); idsVariable.erase (std::unique (idsVariable.begin(), idsVariable.end()), idsVariable.end());
-        std::sort (idsFixed.begin(), idsFixed.end()); idsFixed.erase (std::unique (idsFixed.begin(), idsFixed.end()), idsFixed.end());
-        expect (idsVariable == idsFixed, "the same set of States is selectable regardless of block partitioning");
-
-        logMessage ("  variableBlockStates=" + juce::String ((int) idsVariable.size())
-                    + " fixedBlockStates=" + juce::String ((int) idsFixed.size()));
+        AudioTestHarness variable (cfg), fixed;
+        const auto fx = fixed.resolveFixture ("repeatable_multi_note");
+        const auto plan = variable.planLinear (fx);
+        const auto a = AudioSuite::render (variable, fx, plan);
+        const auto b = AudioSuite::render (fixed, fx, fixed.planLinear (fx));
+        assertReleaseStressContract (a, plan, "variable block sizes");
+        expect (a.output == b.output, "block partitioning adds no discontinuity");
+        expect (! a.frames.empty() && ! b.frames.empty());
+        if (! a.frames.empty() && ! b.frames.empty())
+        {
+            expectGreaterThan (AudioSuite::lastHit (a.frames.back()), 0);
+            expectEquals (AudioSuite::lastHit (a.frames.back()), AudioSuite::lastHit (b.frames.back()));
+            expectEquals (a.frames.back().thetaDeg, b.frames.back().thetaDeg);
+        }
     }
 
     void hundredLoopWraps()
     {
-        beginTest ("Stress: 100 loop wraps retain monotonic timing, bounded output, and State selection");
-
-        AudioHarnessConfig cfg;
-        cfg.sampleRate = 48000.0;
-        cfg.blockSize = 256;
-        AudioTestHarness harness (*this, cfg);
+        beginTest ("100 loop wraps preserve bounded output and hit telemetry");
+        AudioTestHarness harness;
         const auto fx = harness.resolveFixture ("loop_wrap_first_kick");
-        const auto map = AudioTestHarness::buildProvenCorrectiveMap (cfg.sampleRate);
-
-        KickLockAudioProcessor processor;
-        harness.prepareProcessor (processor);
-        expect (harness.applyMapDirect (processor, map));
-        const auto render = harness.render (processor, fx, harness.planLoop (fx, 100));
-
-        assertReleaseStressContract (render, "100 loop wraps");
-        expectEquals (AudioMetrics::internalTimestampBackwardSteps (render.timeline), 0,
-                      "loop wraps never rewind the production monotonic timestamp");
-        expectGreaterThan (AudioMetrics::matchedPersistentBlockCount (render.timeline), 0,
-                           "State branches remain active across the endurance loop");
-        logMessage ("  processedSeconds=" + juce::String (render.processedSeconds, 2)
-                    + " realtimeFactor=" + juce::String (render.realtimeFactor(), 1)
-                    + " stateBlocks=" + juce::String (AudioMetrics::matchedPersistentBlockCount (render.timeline)));
+        const auto plan = harness.planLoop (fx, 101);
+        const auto r = AudioSuite::render (harness, fx, plan);
+        assertReleaseStressContract (r, plan, "100 loop wraps");
+        expect (! r.frames.empty());
+        if (! r.frames.empty())
+            expectGreaterThan (AudioSuite::lastHit (r.frames.back()), 100);
+        expect (std::adjacent_find (r.frames.begin(), r.frames.end(), [] (const auto& a, const auto& b)
+        {
+            return a.frameSeq >= b.frameSeq;
+        }) == r.frames.end(), "looping never rewinds frame publication");
     }
 
     void concurrentInstances()
     {
-        beginTest ("Stress: concurrent processors keep Dynamic State selection independent");
-
+        beginTest ("Two concurrent instances with different rotations match their isolated renders");
+        AudioTestHarness full;
         AudioHarnessConfig cfg;
-        cfg.sampleRate = 48000.0;
-        cfg.blockSizeSequence = { 32, 128, 512, 2048 };
-        cfg.blockSize = 512;
-        AudioTestHarness harness (*this, cfg);
-        const auto fx = harness.resolveFixture ("repeatable_multi_note");
-        const auto map = AudioTestHarness::buildProvenCorrectiveMap (cfg.sampleRate);
-
-        auto renderInstance = [&harness, &fx, &map] ()
-        {
-            KickLockAudioProcessor processor;
-            harness.prepareProcessor (processor);
-            const bool applied = harness.applyMapDirect (processor, map);
-            auto render = harness.render (processor, fx, harness.planLinear (fx));
-            return std::make_pair (applied, std::move (render));
-        };
-
-        auto first = std::async (std::launch::async, renderInstance);
-        auto second = std::async (std::launch::async, renderInstance);
-        const auto left = first.get();
-        const auto right = second.get();
-
-        expect (left.first && right.first, "each instance accepts its own State map publication");
-        assertReleaseStressContract (left.second, "concurrent instance A");
-        assertReleaseStressContract (right.second, "concurrent instance B");
-        expect (AudioSuite::timelinesIdentical (left.second.timeline, right.second.timeline),
-                "independent instances produce the same deterministic selection timeline");
-        expectGreaterThan (AudioMetrics::matchedPersistentBlockCount (left.second.timeline), 0,
-                           "instance A selected a State");
-        expectGreaterThan (AudioMetrics::matchedPersistentBlockCount (right.second.timeline), 0,
-                           "instance B selected a State");
+        cfg.rotation = 2;
+        AudioTestHarness light (cfg);
+        const auto fx = full.resolveFixture ("repeatable_multi_note");
+        const auto plan = full.planLinear (fx);
+        auto first = std::async (std::launch::async, [&] { return AudioSuite::render (full, fx, plan); });
+        auto second = std::async (std::launch::async, [&] { return AudioSuite::render (light, fx, plan); });
+        const auto a = first.get(), b = second.get();
+        assertReleaseStressContract (a, plan, "instance A");
+        assertReleaseStressContract (b, plan, "instance B");
+        expect (a.output != b.output, "test configurations produce different waveforms");
+        expect (a.output == AudioSuite::render (full, fx, plan).output);
+        expect (b.output == AudioSuite::render (light, fx, plan).output);
     }
 };
 

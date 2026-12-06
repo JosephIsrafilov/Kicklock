@@ -447,39 +447,7 @@ public:
     {
         constexpr int blockSize = 256;
 
-        beginTest ("A: source priority New > Legacy > None; Static ignores both");
-        {
-            const auto prototype = makeSyntheticPrototype (0.4f);
-            const auto newMap = makeEligibleMap (prototype, 12);
-            const auto legacyMap = makeUsableLegacyMap();
-            std::vector<float> bass, kick;
-            makeFixture (bass, kick, blockSize * 4, kSR, blockSize * 2);
-
-            auto sourceAfter = [&] (bool publishNew, bool publishLegacy, bool dynamic)
-            {
-                KickLockAudioProcessor processor;
-                prepareProcessor (processor, kSR, blockSize);
-                setParameter (processor, "correction_mode", dynamic ? 1.0f : 0.0f);
-                setParameter (processor, "dynamic_strength", 1.0f);
-                if (publishNew) processor.publishDynamicStateMapForTesting (newMap);
-                if (publishLegacy) processor.publishNoteMapForTesting (legacyMap);
-                driveProcessor (processor, kSR, blockSize, bass, kick, true);
-                return processor.getActiveDynamicMapSourceForTesting();
-            };
-
-            expect (sourceAfter (true, true, true) == DynamicMapSource::NewDynamicStateMap,
-                    "valid New + valid Legacy -> New");
-            expect (sourceAfter (false, true, true) == DynamicMapSource::LegacyDynamicCompatibility,
-                    "empty New + valid Legacy -> Legacy");
-            expect (sourceAfter (true, false, true) == DynamicMapSource::NewDynamicStateMap,
-                    "valid New + empty Legacy -> New");
-            expect (sourceAfter (false, false, true) == DynamicMapSource::None,
-                    "neither -> None");
-            expect (sourceAfter (true, true, false) == DynamicMapSource::None,
-                    "Static ignores both runtime selectors");
-        }
-
-        beginTest ("B: New + Legacy maps coexist through binary round-trip; New wins after restore");
+        beginTest ("New and legacy map payloads coexist through binary round-trip without driving v2");
         {
             KickLockAudioProcessor a;
             prepareProcessor (a, kSR, blockSize);
@@ -505,8 +473,8 @@ public:
             expect (restored.states[0].stableStateId == 0xABCDEF12u,
                     "uint64 stable IDs survive serialization exactly");
             expect (b.getActiveNoteMapForTesting().valid, "legacy map coexists after restore");
-            expect (b.getActiveDynamicMapSourceForTesting() == DynamicMapSource::NewDynamicStateMap,
-                    "source priority after restore is New");
+            expect (b.getActiveDynamicMapSourceForTesting() == DynamicMapSource::None,
+                    "v2 does not activate legacy map routing");
         }
 
         beginTest ("B: absent New child restores empty rather than retaining prior data");

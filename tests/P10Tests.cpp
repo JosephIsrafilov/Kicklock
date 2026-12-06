@@ -82,7 +82,7 @@ static RealtimeCaptureTests realtimeCaptureTestsInstance;
 // P10.2 - End-to-end analyze/apply: feed known kick+bass errors through the
 // processor, ensure analyzeFix recommends the intended correction, applyLatestFix
 // writes those settings, and a second pass materially improves the processed
-// match meter.
+// bass waveform.
 class PhaseFixEndToEndTests : public juce::UnitTest
 {
 public:
@@ -110,6 +110,7 @@ public:
             KickLockAudioProcessor processor;
             processor.enableAllBuses();
             processor.setRateAndBufferSizeDetails (kSampleRate, 2048);
+            processor.apvts.getParameter ("v2_align_mode")->setValueNotifyingHost (1.0f);
             processor.prepareToPlay (kSampleRate, 2048);
             if (auto* p = processor.apvts.getParameter ("crossover_enable")) p->setValueNotifyingHost (0.0f);
 
@@ -117,9 +118,7 @@ public:
             const std::vector<int> kickDelays (4, testCase.kickDelaySamples);
             const std::vector<bool> invertBass (4, testCase.invertBass);
 
-            feedHitSeries (processor, bassDelays, kickDelays, invertBass, 2048);
-            const float beforeDry = processor.dryInputMatchPercent.load();
-            const float beforeProcessed = processor.processedMatchPercent.load();
+            const auto before = feedHitSeries (processor, bassDelays, kickDelays, invertBass, 2048);
 
             const auto fix = processor.analyzeFix();
             const float expectedDelayMs = (float) testCase.kickDelaySamples / (float) kSampleRate * 1000.0f;
@@ -130,17 +129,13 @@ public:
             expect (fix.bassPolarityInvert == testCase.invertBass);
 
             expect (processor.applyLatestFix());
-            expectWithinAbsoluteError (rawParam (processor, "delayMs"), fix.bassDelayMs, 0.02f);
-            expectWithinAbsoluteError (rawParam (processor, "polarityInvert"),
+            expectWithinAbsoluteError (rawParam (processor, "delay_ms"), fix.bassDelayMs, 0.02f);
+            expectWithinAbsoluteError (rawParam (processor, "polarity_invert"),
                                        fix.bassPolarityInvert ? 1.0f : 0.0f, 1.0e-7f);
 
-            feedHitSeries (processor, bassDelays, kickDelays, invertBass, 2048);
-            const float afterDry = processor.dryInputMatchPercent.load();
-            const float afterProcessed = processor.processedMatchPercent.load();
-
-            expectGreaterThan (afterProcessed, beforeProcessed + 15.0f);
-            expectGreaterThan (afterProcessed, afterDry + 15.0f);
-            expectWithinAbsoluteError (afterDry, beforeDry, 5.0f);
+            const auto after = feedHitSeries (processor, bassDelays, kickDelays, invertBass, 2048);
+            expectGreaterThan (after, before + 0.15f, "rendered correlation improves after manual fix");
+            expectGreaterThan (after, 0.9f, "rendered low-end matches the delayed kick");
         }
     }
 
@@ -153,7 +148,7 @@ private:
         return 0.0f;
     }
 
-    static void feedHitSeries (KickLockAudioProcessor& processor,
+    static float feedHitSeries (KickLockAudioProcessor& processor,
                                const std::vector<int>& bassDelays,
                                const std::vector<int>& kickDelays,
                                const std::vector<bool>& invertBass,
@@ -167,6 +162,7 @@ private:
         const int startOffset = 1500;
         const int totalSamples = startOffset + hitCount * hitSpacing + eventLength;
 
+        double cross = 0, bb = 0, kk = 0;
         for (int start = 0; start < totalSamples; start += blockSize)
         {
             const int numSamples = std::min (blockSize, totalSamples - start);
@@ -212,7 +208,21 @@ private:
 
             juce::MidiBuffer midi;
             processor.processBlock (buffer, midi);
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const int k = start + i - processor.getLatencySamples() - startOffset;
+                const int within = k % hitSpacing - kickDelays.front();
+                if (k < 0 || k / hitSpacing >= hitCount || within < 256 || within >= eventLength - 256)
+                    continue;
+                const auto reference = std::exp (-6.0 * within / kSampleRate)
+                    * std::sin (kTwoPi * 70.0 * within / kSampleRate);
+                const auto bass = buffer.getSample (0, i);
+                cross += bass * reference;
+                bb += bass * bass;
+                kk += reference * reference;
+            }
         }
+        return (float) (cross / std::sqrt (bb * kk));
     }
 };
 

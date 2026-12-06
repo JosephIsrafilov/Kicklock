@@ -218,7 +218,7 @@ public:
                             "correction path must not make the output depend on the sidechain");
         }
 
-        beginTest ("T0: full processor main output is independent of the kick sidechain");
+        beginTest ("T0: STATIC with post effects off is independent of the kick sidechain");
         {
             const double sr = 48000.0;
             const int blockSize = 256;
@@ -229,8 +229,9 @@ public:
                 KickLockAudioProcessor processor;
                 processor.enableAllBuses();
                 processor.setRateAndBufferSizeDetails (sr, blockSize);
+                processor.apvts.getParameter ("v2_align_mode")->setValueNotifyingHost (1.0f);
                 processor.prepareToPlay (sr, blockSize);
-                // Crossover ON is the path that used to feed the transient EQ.
+                // The manual crossover remains enabled in STATIC.
                 if (auto* p = processor.apvts.getParameter ("crossover_enable"))
                     p->setValueNotifyingHost (1.0f);
 

@@ -7,7 +7,7 @@ if(MSVC AND NOT DEFINED CMAKE_GENERATOR_TOOLSET)
     set(CMAKE_GENERATOR_TOOLSET "host=x64")
 endif()
 
-project(KickLock VERSION 0.4.0)
+project(KickLock VERSION 2.0.0)
 
 # Only meaningful for Visual Studio generators; setting it under Makefiles/
 # Ninja (Linux CI) makes every sub-configure — including JUCE's FetchContent
@@ -32,6 +32,7 @@ FetchContent_MakeAvailable(JUCE)
 
 juce_add_plugin(KickLock
     COMPANY_NAME "OpenSource"
+    VERSION ${PROJECT_VERSION}
     FORMATS VST3 AU Standalone
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE

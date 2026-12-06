@@ -412,7 +412,7 @@ public:
         constexpr int blockSize = 256;
         constexpr int warmSamples = 48000;
 
-        beginTest ("T11: matching map is consumed, latest queue snapshot wins, and statuses publish");
+        beginTest ("T11: matching map is consumed, latest legacy queue snapshot wins without driving v2");
         {
             KickLockAudioProcessor processor;
             prepareProcessor (processor, sampleRate, blockSize);
@@ -428,13 +428,12 @@ public:
 
             expect (processor.getActiveNoteMapForTesting().valid);
             expectWithinAbsoluteError (processor.getActiveNoteMapForTesting().global.allpassFreqHz, 63.0f, 1.0e-6f);
-            expectEquals (processor.activeMidiNote.load(), 33);
             expect (! processor.dynamicFallbackActive.load());
             expect (! processor.dynamicMapStale.load());
             expect (allFinite (output));
         }
 
-        beginTest ("T11: Static is unchanged by an active map; Dynamic ignores Pitch Follow while Static honours it");
+        beginTest ("Legacy note maps are inaudible while manual Pitch Follow remains usable");
         {
             auto render = [&] (bool dynamic, bool pitchFollow, bool publishMap)
             {
@@ -451,44 +450,13 @@ public:
             const auto staticWithMap = render (false, false, true);
             expectLessThan (maxAbsDifference (staticWithoutMap, staticWithMap), 1.0e-6f);
 
-            const auto dynamicFollowOff = render (true, false, true);
-            const auto dynamicFollowOn = render (true, true, true);
-            expectLessThan (maxAbsDifference (dynamicFollowOff, dynamicFollowOn), 1.0e-6f);
+            const auto withoutMap = render (true, false, false);
+            const auto withMap = render (true, false, true);
+            expectLessThan (maxAbsDifference (withoutMap, withMap), 1.0e-6f);
 
             const auto staticFollowOff = render (false, false, false);
             const auto staticFollowOn = render (false, true, false);
             expectGreaterThan (maxAbsDifference (staticFollowOff, staticFollowOn), 1.0e-4f);
-        }
-
-        beginTest ("T11: disabled phase filter, empty map, and stale map publish exact fallback states");
-        {
-            KickLockAudioProcessor disabled;
-            prepareProcessor (disabled, sampleRate, blockSize);
-            configureProcessor (disabled, true, false);
-            expect (disabled.publishNoteMapForTesting (makeMap()));
-            processTone (disabled, sampleRate, blockSize, 0, blockSize * 3, false);
-            expect (! disabled.dynamicFallbackActive.load());
-            expect (! disabled.dynamicMapStale.load());
-            expectEquals (disabled.activeMidiNote.load(), -1);
-
-            KickLockAudioProcessor empty;
-            prepareProcessor (empty, sampleRate, blockSize);
-            configureProcessor (empty, true);
-            processTone (empty, sampleRate, blockSize, 0, warmSamples, false);
-            expect (empty.dynamicFallbackActive.load());
-            expect (! empty.dynamicMapStale.load());
-            expectEquals (empty.activeMidiNote.load(), -1);
-
-            KickLockAudioProcessor stale;
-            prepareProcessor (stale, sampleRate, blockSize);
-            configureProcessor (stale, true);
-            expect (stale.publishNoteMapForTesting (makeMap()));
-            setParameter (stale, "delay_ms", 1.2f);
-            setParameter (stale, "delayMs", 1.2f);
-            processTone (stale, sampleRate, blockSize, 0, warmSamples, false);
-            expect (stale.dynamicFallbackActive.load());
-            expect (stale.dynamicMapStale.load());
-            expectEquals (stale.activeMidiNote.load(), -1);
         }
 
         beginTest ("T11/T13: active map survives prepareToPlay at a new host sample rate");
@@ -515,22 +483,6 @@ public:
             expect (allFinite (output));
         }
 
-        beginTest ("T11: replacing an active map resets the held-note state before stale fallback");
-        {
-            KickLockAudioProcessor processor;
-            prepareProcessor (processor, sampleRate, blockSize);
-            configureProcessor (processor, true);
-            expect (processor.publishNoteMapForTesting (makeMap()));
-            processTone (processor, sampleRate, blockSize, 0, warmSamples, false);
-            expectEquals (processor.getDynamicLastMidiForTesting(), 33);
-
-            auto replacement = makeMap();
-            replacement.base.delayMs += 1.0f;
-            expect (processor.publishNoteMapForTesting (replacement));
-            processTone (processor, sampleRate, blockSize, warmSamples, blockSize, false);
-            expectEquals (processor.getDynamicLastMidiForTesting(), -1);
-            expect (processor.dynamicMapStale.load());
-        }
     }
 };
 

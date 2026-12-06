@@ -608,8 +608,6 @@ private:
     std::atomic<float> uiScale {1};
     std::atomic<bool> lightTheme {false}, negativeVZoom {false}, showGhost {true}, showSum {false};
     void processV2Block(juce::AudioBuffer<float>& buffer, bool bypassed);
-    void processLegacyBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&);
-    void processLegacyBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&);
 
     struct ParameterSnapshot
     {
@@ -932,7 +930,6 @@ private:
     // sounds like (post-correction in processBlock, post-fixed-delay-only in
     // processBlockBypassed); `sidechainMonoRaw` is the raw, not-yet-latency-
     // aligned sidechain mono sample.
-    void pushMetersScopeAndTransientState (float mainMono, float sidechainMonoRaw) noexcept;
     ParameterSnapshot captureCurrentParameterSnapshot() const;
     void restoreParameterSnapshot (const ParameterSnapshot&);
     // Captures the rollback bundle exactly once (no-op if already valid), so the

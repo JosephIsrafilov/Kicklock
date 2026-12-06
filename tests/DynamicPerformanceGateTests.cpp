@@ -1,4 +1,5 @@
 #include "TestCommon.h"
+#include "dsp/v2/ScopeFrame.h"
 
 #include "DynamicReleaseFixture.h"
 
@@ -180,17 +181,11 @@ namespace
         juce::MidiBuffer midi;
         bool finite = true;
 
-        bool prepareAndWarm (const DynamicReleaseFixture& fixture, int blockSize, const DynamicStateMap& map)
+        bool prepareAndWarm (const DynamicReleaseFixture& fixture, int blockSize)
         {
             processor.enableAllBuses();
             processor.setRateAndBufferSizeDetails (fixture.sampleRate, blockSize);
             processor.prepareToPlay (fixture.sampleRate, blockSize);
-            if (auto* mode = processor.apvts.getParameter ("correction_mode"))
-                mode->setValueNotifyingHost (mode->convertTo0to1 (1.0f));
-            if (auto* strength = processor.apvts.getParameter ("dynamic_strength"))
-                strength->setValueNotifyingHost (strength->convertTo0to1 (1.0f));
-            if (! processor.publishDynamicStateMapForTesting (map))
-                return false;
             blocks = makeHostBlocks (fixture, blockSize);
             for (auto& block : blocks)
                 block.input.setSize (juce::jmax (processor.getTotalNumInputChannels(), processor.getTotalNumOutputChannels()),
@@ -347,32 +342,19 @@ public:
             }
         }
 
-        beginTest ("Measurement callback batch reaches the processor worker handoff without timed allocations");
+        beginTest ("STUDIO v2 renders preallocated stereo blocks and publishes real hit telemetry");
         const auto measurementFixture = makeDynamicReleaseFixture (48000.0);
-        const auto measurementMap = performanceMap (1, false);
+
         std::array<MeasurementBatch, kBatchCount> measurementBatches;
         for (auto& batch : measurementBatches)
-            expect (batch.prepareAndWarm (measurementFixture, 128, measurementMap));
+            expect (batch.prepareAndWarm (measurementFixture, 128));
         const auto measurementSample = measure (measurementBatches,
                                                 [] (MeasurementBatch& batch) { return batch.render(); },
                                                 (double) measurementFixture.bass.size() / measurementFixture.sampleRate);
-        logAndAssert ("Runtime measurement capture", 48000.0, 128, measurementSample, nullptr);
-        auto& measurementProcessor = measurementBatches.back().processor;
-        expectGreaterThan ((int64_t) measurementProcessor.getDynamicProductionDiagnosticsForTesting().completedObservations,
-                           (int64_t) 0, "measurement scenario completes real runtime observations");
-        bool verified = false;
-        for (int attempt = 0; attempt < 250 && ! verified; ++attempt)
-        {
-            const auto summary = measurementProcessor.getDynamicVerifiedMeasurementForTesting (1);
-            verified = summary.availability == DynamicMeasurementAvailability::Available
-                    || summary.availability == DynamicMeasurementAvailability::InsufficientMaterial;
-            if (! verified)
-            {
-                juce::Thread::sleep (2);
-                expect (measurementBatches.back().render());
-            }
-        }
-        expect (verified, "measurement scenario reaches the worker handoff and fresh Verified sidecar");
+        logAndAssert ("V2 STUDIO PER-HIT", 48000.0, 128, measurementSample, nullptr);
+        kicklock::v2::ScopeFrame frame {};
+        expect (measurementBatches.back().processor.readScopeFrame (frame));
+        expect (std::any_of (frame.clashMap.begin(), frame.clashMap.end(), [] (const auto& hit) { return hit.valid; }));
     }
 };
 

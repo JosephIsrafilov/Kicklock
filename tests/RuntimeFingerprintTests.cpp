@@ -202,56 +202,6 @@ public:
             expectLessThan (worstJump, 0.25f);
         }
 
-        beginTest ("PluginProcessor consumes the onset fingerprint without live pitch selection");
-        {
-            const auto material = makeFingerprintMaterial (0);
-            const auto filtered = lowPassForProcessor (material);
-            const int onset = learnDetectorOnset (filtered.kick);
-            const auto fingerprint = makeConflictFingerprint (filtered.bass.data(), filtered.kick.data(),
-                                                               (int) filtered.kick.size(), kFingerprintSampleRate, onset);
-            expect (onset >= 0 && fingerprint.valid);
-            KickLockAudioProcessor processor;
-            processor.enableAllBuses();
-            processor.setRateAndBufferSizeDetails (kFingerprintSampleRate, 64);
-            processor.prepareToPlay (kFingerprintSampleRate, 64);
-            setProcessorValue (processor, "correction_mode", 1.0f);
-            setProcessorValue (processor, "allpass_enable", 1.0f);
-            setProcessorValue (processor, "phaseFilterEnabled", 1.0f);
-            setProcessorValue (processor, "delay_ms", 0.0f);
-            setProcessorValue (processor, "delayMs", 0.0f);
-            setProcessorValue (processor, "polarity_invert", 0.0f);
-            setProcessorValue (processor, "polarityInvert", 0.0f);
-            setProcessorValue (processor, "crossover_enable", 1.0f);
-            setProcessorValue (processor, "crossover_freq", 150.0f);
-            setProcessorValue (processor, "rotatorStages", 0.0f);
-            setProcessorValue (processor, "delayInterp", 0.0f);
-            expect (processor.publishNoteMapForTesting (makeStateMap (fingerprint.pack(), fingerprint.pack())));
-
-            for (int offset = 0; offset < 512; offset += 64)
-            {
-                juce::AudioBuffer<float> buffer (juce::jmax (processor.getTotalNumInputChannels(),
-                                                             processor.getTotalNumOutputChannels()), 64);
-                buffer.clear();
-                for (int i = 0; i < 64; ++i)
-                {
-                    const int index = offset + i;
-                    const float kick = index < (int) material.kick.size() ? material.kick[(size_t) index] : 0.0f;
-                    const float bass = index < (int) material.bass.size() ? material.bass[(size_t) index] : 0.0f;
-                    buffer.setSample (0, i, bass);
-                    if (buffer.getNumChannels() > 1) buffer.setSample (1, i, bass);
-                    if (buffer.getNumChannels() > 2) buffer.setSample (2, i, kick);
-                    if (buffer.getNumChannels() > 3) buffer.setSample (3, i, kick);
-                }
-                juce::MidiBuffer midi;
-                processor.processBlock (buffer, midi);
-            }
-            logMessage ("plugin activeMidi=" + juce::String (processor.activeMidiNote.load())
-                        + " fallback=" + juce::String ((int) processor.dynamicFallbackActive.load())
-                        + " stale=" + juce::String ((int) processor.dynamicMapStale.load()));
-            expectEquals (processor.activeMidiNote.load(), 36);
-            expect (! processor.dynamicFallbackActive.load());
-        }
-
         beginTest ("Runtime matching cost is bounded to the fixed state array");
         {
             const auto material = makeFingerprintMaterial (0);

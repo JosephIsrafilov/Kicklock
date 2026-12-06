@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.0]
+
+### Added
+- Trigger-locked Kick/Bass/Sum oscilloscope with cancellation hatching, an adjustable
+  Optimize At marker, peak telemetry and an eight-hit Clash Map in a native JUCE 8 editor.
+- Six factory presets, Dark/Light themes, UI scaling and a Manual / Advanced panel.
+- Kick Ducker, Sub Mono, stereo-linked Peak Guard and latency-aligned Clickless Bypass.
+
+### Changed
+- Replaced the Learn playback engine with PER-HIT, FOLLOW and STATIC alignment,
+  FULL, SUB-TAPER and LIGHT rotation, and STUDIO, SHORT and zero-latency LIVE modes.
+- Release CI builds and runs the full CTest suite, including VST3 host acceptance
+  and pluginval strictness 10 against the bundle.
+
+### Compatibility
+- Preserved plugin identity and v0.4.0 parameter IDs. Legacy state loads with
+  manual settings preserved; legacy learned maps no longer drive playback.
+
 ## [0.4.0] - 2026-08-03
 
 ### Dynamic input-state hardening

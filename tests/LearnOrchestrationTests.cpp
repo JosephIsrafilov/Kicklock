@@ -809,7 +809,7 @@ public:
                     p.prepareToPlay (96000.0, 128);
                 }), 100);
                 pause->release();
-                expectEquals (p.getLatencySamples(), (int) std::ceil (96000.0 * 0.020));
+                expectEquals (p.getLatencySamples(), (int) std::lround (96000.0 * 0.096));
                 expectEquals ((int) p.getLearnState(), (int) LearnState::Idle);
             }
 
