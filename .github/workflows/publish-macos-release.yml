@@ -162,7 +162,7 @@ jobs:
   macos:
     name: macOS universal VST3/AU internal build and signing
     needs: preflight
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       TAG: ${{ inputs.tag }}
       SIGNING_READY: ${{ needs.preflight.outputs.signing_ready }}
