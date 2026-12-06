@@ -61,8 +61,9 @@ void DualBranchCrossfader::process(const float* const* inPhase, const float* con
     {
         const auto gain = position == length ? to : currentVector();
         for (int ch = 0; ch < channels; ++ch)
-            output[ch][i] = static_cast<float>(inPhase[ch][i] * gain.cosine
-                          - (quadrature == nullptr ? 0 : quadrature[ch][i] * gain.sine));
+            output[ch][i] = gain.cosine == 1 && gain.sine == 0 ? inPhase[ch][i]
+                : static_cast<float>(inPhase[ch][i] * gain.cosine
+                    - (quadrature == nullptr ? 0 : quadrature[ch][i] * gain.sine));
         if (position < length)
             ++position;
     }

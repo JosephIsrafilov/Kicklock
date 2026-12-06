@@ -299,10 +299,45 @@ jobs:
             CHANGELOG.md
           if-no-files-found: error
 
+  linux:
+    name: Linux x64 VST3 build and validation
+    needs: preflight
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+      - name: Verify exact clean tagged source
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          test "$TAG" = "v2.0.0"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "$TAG^{commit}")"
+          test -z "$(git status --porcelain)"
+          git diff-tree --check HEAD
+      - name: Install JUCE build and headless UI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libfreetype6-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libgl1-mesa-dev xvfb xauth
+      - name: Build and validate Linux VST3
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DKICKLOCK_ENABLE_PLUGINVAL=ON
+          cmake --build build-release --config Release --parallel 4
+          xvfb-run -a ctest --test-dir build-release -C Release --output-on-failure --no-tests=error
+          bash scripts/package-linux-vst3.sh build-release KickLock-v2.0.0-linux-x64-vst3.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-assets
+          path: KickLock-v2.0.0-linux-x64-vst3.zip
+          if-no-files-found: error
+
   publish:
     name: Publish signed GitHub Release
-    needs: [preflight, windows, macos]
-    if: ${{ needs.preflight.outputs.signing_ready == 'true' && needs.windows.result == 'success' && needs.macos.result == 'success' }}
+    needs: [preflight, windows, macos, linux]
+    if: ${{ needs.preflight.outputs.signing_ready == 'true' && needs.windows.result == 'success' && needs.macos.result == 'success' && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -336,33 +371,15 @@ jobs:
           test -s release-notes.md
           ! grep -Eq '^## \[(Unreleased|0\.4\.0|0\.3\.1|0\.2\.)' release-notes.md
 
-      - name: Create or update the signed release
+      - name: Publish all verified release packages together
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "KickLock $TAG" --notes-file release-notes.md
-          else
-            gh release create "$TAG" --verify-tag --title "KickLock $TAG" --notes-file release-notes.md --latest
-          fi
-
-      - name: Remove stale release assets
-        run: |
-          set -euo pipefail
-          while IFS= read -r asset; do
-            case "$asset" in
-              "KickLock-v2.0.0-windows-x64-vst3.zip"|"KickLock-v2.0.0-macos-universal-vst3.zip"|"KickLock-v2.0.0-macos-universal-au.zip") ;;
-              *) gh release delete-asset "$TAG" "$asset" --yes ;;
-            esac
-          done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
-
-      - name: Upload exactly three signed ZIP artifacts
-        run: |
-          set -euo pipefail
-          test -f release-assets/KickLock-v2.0.0-windows-x64-vst3.zip
-          test -f release-assets/KickLock-v2.0.0-macos-universal-vst3.zip
-          test -f release-assets/KickLock-v2.0.0-macos-universal-au.zip
-          gh release upload "$TAG" \
-            release-assets/KickLock-v2.0.0-windows-x64-vst3.zip \
-            release-assets/KickLock-v2.0.0-macos-universal-vst3.zip \
-            release-assets/KickLock-v2.0.0-macos-universal-au.zip \
-            --clobber
+          assets=(
+            release-assets/KickLock-v2.0.0-windows-x64-vst3.zip
+            release-assets/KickLock-v2.0.0-macos-universal-vst3.zip
+            release-assets/KickLock-v2.0.0-macos-universal-au.zip
+            release-assets/KickLock-v2.0.0-linux-x64-vst3.zip
+          )
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          gh release create "$TAG" "${assets[@]}" --verify-tag \
+            --title "KickLock $TAG" --notes-file release-notes.md --latest

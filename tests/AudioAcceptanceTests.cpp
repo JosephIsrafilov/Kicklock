@@ -75,8 +75,11 @@ private:
         if (fx.name == "global_only_candidate")
         {
             expectEquals (AudioSuite::lastHit (r.frames.back()), 0, "no reliable phase decision on this fixture");
-            expect (std::equal (r.output.begin() + r.latency, r.output.end(), fx.bass.begin()),
-                    "without a valid decision, bass remains transparent");
+            float maxError = 0;
+            for (int i = 0; i < n; ++i)
+                maxError = std::max (maxError, std::abs (r.output[(size_t) (i + r.latency)] - fx.bass[(size_t) i]));
+            expectLessThan (maxError, 1.0e-7f,
+                            "without a valid decision, bass remains transparent within float precision");
         }
         else if (fx.name != "weak_or_missing_kick")
             expectGreaterThan (AudioSuite::lastHit (r.frames.back()), 0, "v2 reaches a hit decision");

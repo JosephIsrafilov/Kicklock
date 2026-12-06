@@ -264,7 +264,8 @@ ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, boo
         double filtered = wet;
         for (int stage = 0; stage < overrides.stages; ++stage)
             filtered = rotation[ch][stage].tick(filtered, coefficients);
-        result.bass[ch] = static_cast<float>(high + std::lerp(wet, filtered, allpass));
+        if (overrides.crossover || extraDelay != 0 || polarity != 1 || allpass != 0)
+            result.bass[ch] = static_cast<float>(high + std::lerp(wet, filtered, allpass));
     }
     write = (write + 1) % capacity;
     manualWrite = (manualWrite + 1) % manualCapacity;

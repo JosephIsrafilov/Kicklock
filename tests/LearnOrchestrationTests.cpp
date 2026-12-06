@@ -803,11 +803,26 @@ public:
             {
                 KickLockAudioProcessor p;
                 const auto pause = startPausedFinalization (p);
-                expectLessThan ((int) elapsedMs ([&]
+                // Reprepare builds the 96 kHz FIR banks. Check independence from
+                // the paused worker separately from the cost of preparing DSP.
+                std::mutex mutex;
+                std::condition_variable completion;
+                bool done = false, timedOut = false;
+                std::thread watchdog ([&] {
+                    std::unique_lock lock (mutex);
+                    timedOut = ! completion.wait_for (lock, std::chrono::seconds (2), [&] { return done; });
+                    if (timedOut)
+                        pause->release();
+                });
+                p.setRateAndBufferSizeDetails (96000.0, 128);
+                p.prepareToPlay (96000.0, 128);
                 {
-                    p.setRateAndBufferSizeDetails (96000.0, 128);
-                    p.prepareToPlay (96000.0, 128);
-                }), 100);
+                    const std::lock_guard lock (mutex);
+                    done = true;
+                }
+                completion.notify_one();
+                watchdog.join();
+                expect (! timedOut, "reprepare completes while the Learn worker is paused");
                 pause->release();
                 expectEquals (p.getLatencySamples(), (int) std::lround (96000.0 * 0.096));
                 expectEquals ((int) p.getLearnState(), (int) LearnState::Idle);

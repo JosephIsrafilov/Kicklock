@@ -139,3 +139,11 @@ jobs:
         run: cmake --build build --config Release --parallel 4
       - name: Run all CTest suites and pluginval strictness 10
         run: xvfb-run -a ctest --test-dir build -C Release --output-on-failure --no-tests=error
+
+      - name: Package and check Linux x64 VST3
+        run: bash scripts/package-linux-vst3.sh build KickLock-Linux-x64-VST3.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KickLock-Linux
+          path: KickLock-Linux-x64-VST3.zip
+          if-no-files-found: error

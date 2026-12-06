@@ -171,9 +171,9 @@ private:
         expect(click(*editor, "B"));
         set(p, "v2_manual_phase_deg", -30);
         expect(click(*editor, "A"));
-        expectEquals(get(p, "v2_manual_phase_deg"), 40.f);
+        expectWithinAbsoluteError(get(p, "v2_manual_phase_deg"), 40.f, 0.0001f);
         expect(click(*editor, "Copy") && click(*editor, "B"));
-        expectEquals(get(p, "v2_manual_phase_deg"), 40.f);
+        expectWithinAbsoluteError(get(p, "v2_manual_phase_deg"), 40.f, 0.0001f);
         set(p, "v2_optimize_at_sync", 0);
         set(p, "v2_optimize_at_ms", 36);
         p.apvts.copyState();

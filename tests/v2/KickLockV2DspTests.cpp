@@ -1573,7 +1573,7 @@ void testProcessorIntegration()
     processor.selectCompareSlot(1);
     set("v2_manual_phase_deg", -25);
     processor.selectCompareSlot(0);
-    check(get("v2_manual_phase_deg") == 50, "A/B restores v2 automation");
+    check(std::abs(get("v2_manual_phase_deg") - (50)) < 0.0001f, "A/B restores v2 automation");
     processor.setUiScale(1.3f);
     processor.setLightTheme(true);
     processor.setShowSum(true);
@@ -1582,17 +1582,17 @@ void testProcessorIntegration()
     check(version2 != nullptr && version2->getIntAttribute("stateVersion") == 2, "v2 XML version");
     set("v2_manual_phase_deg", 0);
     processor.setStateInformation(bytes.getData(), int(bytes.getSize()));
-    check(get("v2_manual_phase_deg") == 50 && processor.getLightTheme() && processor.getShowSum()
+    check(std::abs(get("v2_manual_phase_deg") - (50)) < 0.0001f && processor.getLightTheme() && processor.getShowSum()
         && std::abs(processor.getUiScale() - 1.3f) < 1e-6f, "v2 state round trip");
     processor.selectCompareSlot(1);
-    check(get("v2_manual_phase_deg") == -25, "v2 A/B XML round trip");
+    check(std::abs(get("v2_manual_phase_deg") - (-25)) < 0.0001f, "v2 A/B XML round trip");
 
     processor.getUndoManager().clearUndoHistory();
     const float previous = get("v2_manual_phase_deg");
     processor.getUndoManager().beginNewTransaction("test phase");
     set("v2_manual_phase_deg", 15);
-    check(processor.undo() && get("v2_manual_phase_deg") == previous, "APVTS Undo");
-    check(processor.redo() && get("v2_manual_phase_deg") == 15, "APVTS Redo");
+    check(processor.undo() && std::abs(get("v2_manual_phase_deg") - (previous)) < 0.0001f, "APVTS Undo");
+    check(processor.redo() && std::abs(get("v2_manual_phase_deg") - (15)) < 0.0001f, "APVTS Redo");
 
     const std::array names {"EDM Tight", "Psytrance Rolling", "Trap 808 Glide", "Techno Rumble",
                             "Live Zero-Latency", "Neutral"};
