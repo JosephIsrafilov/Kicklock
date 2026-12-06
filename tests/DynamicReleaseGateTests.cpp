@@ -357,15 +357,6 @@ namespace
         int64_t preLatencySample = 0;
     };
 
-    BranchTransition findBranchTransition (const std::vector<DynamicRuntimeSnapshot>& snapshots,
-                                           DynamicSelectorBranchKind fromKind, DynamicSelectorBranchKind toKind)
-    {
-        for (size_t i = 1; i < snapshots.size(); ++i)
-            if (snapshots[i - 1].activeBranchKind == fromKind && snapshots[i].activeBranchKind == toKind)
-                return { true, snapshots[i].timestampSample };
-        return {};
-    }
-
     BranchTransition findStateIdentityTransition (const std::vector<DynamicRuntimeSnapshot>& snapshots)
     {
         for (size_t i = 1; i < snapshots.size(); ++i)
@@ -389,13 +380,7 @@ namespace
         return {};
     }
 
-    BranchTransition findBypassTransition (const std::vector<DynamicRuntimeSnapshot>& snapshots, bool enteringBypass)
-    {
-        for (size_t i = 1; i < snapshots.size(); ++i)
-            if (snapshots[i - 1].bypassActive != enteringBypass && snapshots[i].bypassActive == enteringBypass)
-                return { true, snapshots[i].timestampSample };
-        return {};
-    }
+
 }
 
 class DynamicReleaseGateTests : public juce::UnitTest
@@ -560,7 +545,7 @@ public:
                     "bounded Hold releases stale State correction after two events");
         }
 
-        beginTest ("Actual Learn applies its emitted Dynamic map through runtime, measurements, and save/reload");
+        beginTest ("Legacy Learn payload preserves packages across save/reload without activating map routing");
         {
             const auto learnFixture = makeDynamicReleaseFixture (48000.0);
             const auto runtimeFixture = makeDynamicReleaseFixture (48000.0);
@@ -596,37 +581,6 @@ public:
                         + " stableIds=" + learnedIdLog);
             expect (first.applyLatestLearnResult(), first.getLearnApplyBlockedReason());
 
-            std::vector<float> firstOutput;
-            std::vector<DynamicRuntimeSnapshot> firstSnapshots;
-            firstOutput.reserve (runtimeFixture.bass.size());
-            firstSnapshots.reserve (runtimeFixture.bass.size() / 256 + 1);
-            driveProcessor (first, runtimeFixture, 256, &firstOutput, &firstSnapshots);
-            expect (first.getActiveDynamicMapSourceForTesting() == DynamicMapSource::NewDynamicStateMap);
-            expect (finiteAndBounded (firstOutput));
-            expect (! firstSnapshots.empty());
-            const auto runtimeSnapshot = first.getDynamicRuntimeSnapshotForTesting();
-            expect (runtimeSnapshot.mapValid && runtimeSnapshot.source == DynamicMapSource::NewDynamicStateMap);
-            expectEquals (runtimeSnapshot.stateCount, learnedStateCount);
-
-            int predictedStates = 0;
-            for (const auto id : learnedIds)
-            {
-                if (id == 0)
-                    continue;
-                const auto predicted = first.getDynamicPredictedMeasurementForTesting (id);
-                expect (isValidDynamicMeasurementSummary (predicted));
-                predictedStates += predicted.availability != DynamicMeasurementAvailability::Unavailable ? 1 : 0;
-            }
-            expectGreaterThan (predictedStates, 0, "actual Learn contributes predicted, not fabricated Verified, measurements");
-
-            // Runtime verification must be generated from fresh audible events, not
-            // copied from Learn. Replaying the prepared fixture supplies enough
-            // valid events for the runtime capture/worker handoff path to run.
-            for (int pass = 0; pass < 4; ++pass)
-                driveProcessor (first, runtimeFixture, 256);
-            const auto runtimeDiagnostics = first.getDynamicProductionDiagnosticsForTesting();
-            expectGreaterThan ((int64_t) runtimeDiagnostics.completedObservations, (int64_t) 0);
-
             juce::MemoryBlock state;
             first.getStateInformation (state);
             KickLockAudioProcessor restored;
@@ -634,26 +588,11 @@ public:
             restored.setStateInformation (state.getData(), (int) state.getSize());
 
             std::vector<float> restoredOutput;
-            std::vector<DynamicRuntimeSnapshot> restoredSnapshots;
-            restoredOutput.reserve (runtimeFixture.bass.size());
-            restoredSnapshots.reserve (runtimeFixture.bass.size() / 256 + 1);
-            driveProcessor (restored, runtimeFixture, 256, &restoredOutput, &restoredSnapshots);
-            expect (restored.getActiveDynamicMapSourceForTesting() == DynamicMapSource::NewDynamicStateMap);
+            driveProcessor (restored, runtimeFixture, 256, &restoredOutput);
+            expect (restored.getActiveDynamicMapSourceForTesting() == DynamicMapSource::None);
             expect (stableIds (restored.getActiveDynamicStateMapForTesting()) == learnedIds);
             expect (sameCorrectionPackages (restored.getActiveDynamicStateMapForTesting(), pending.dynamicMap));
             expect (finiteAndBounded (restoredOutput));
-            expectEquals ((int) restoredOutput.size(), (int) firstOutput.size());
-            float maximumDifference = 0.0f;
-            for (size_t i = 0; i < std::min (firstOutput.size(), restoredOutput.size()); ++i)
-                maximumDifference = std::max (maximumDifference, std::abs (firstOutput[i] - restoredOutput[i]));
-            expectLessThan (maximumDifference, 2.0e-4f, "same-platform saved New Dynamic map renders deterministically");
-
-            const auto restoredSnapshot = restored.getDynamicRuntimeSnapshotForTesting();
-            expect (restoredSnapshot.mapValid && restoredSnapshot.source == runtimeSnapshot.source);
-            expect (restoredSnapshot.activeBranchKind == runtimeSnapshot.activeBranchKind);
-            expectEquals ((int64_t) restoredSnapshot.selectedSemanticStateId,
-                          (int64_t) runtimeSnapshot.selectedSemanticStateId);
-            expect (restoredSnapshot.selectorDiagnostic == runtimeSnapshot.selectorDiagnostic);
             for (const auto id : learnedIds)
                 if (id != 0)
                     expect (restored.getDynamicVerifiedMeasurementForTesting (id).availability
@@ -661,7 +600,7 @@ public:
                             "Verified runtime evidence is fresh after restore");
         }
 
-        beginTest ("New Dynamic processor lifecycle preserves PDC, source priority, snapshots, save/reload, and finite output");
+        beginTest ("V2 lifecycle preserves STUDIO PDC, audio, and legacy map payload through save/reload");
         for (const auto [rate, block] : { std::pair { 44100.0, 7 }, std::pair { 48000.0, 64 },
                                            std::pair { 96000.0, 127 }, std::pair { 192000.0, 512 } })
         {
@@ -676,12 +615,9 @@ public:
             std::vector<float> firstOutput;
             firstOutput.reserve (fixture.bass.size());
             driveProcessor (first, fixture, block, &firstOutput);
-            expectEquals (first.getLatencySamples(), (int) std::ceil (rate * 0.020));
-            expect (first.getActiveDynamicMapSourceForTesting() == DynamicMapSource::NewDynamicStateMap);
+            expectEquals (first.getLatencySamples(), (int) std::lround (rate * 0.096));
+            expect (first.getActiveDynamicMapSourceForTesting() == DynamicMapSource::None);
             expect (finiteAndBounded (firstOutput));
-            const auto snapshot = first.getDynamicRuntimeSnapshotForTesting();
-            expect (snapshot.mapValid && snapshot.source == DynamicMapSource::NewDynamicStateMap);
-            expectEquals (snapshot.stateCount, getOccupiedDynamicStateCount (lifecycleMap));
             expect (! first.getActiveNoteMapForTesting().valid, "New Dynamic never fabricates a legacy note map");
 
             juce::MemoryBlock state;
@@ -692,10 +628,11 @@ public:
             std::vector<float> restoredOutput;
             restoredOutput.reserve (fixture.bass.size());
             driveProcessor (restored, fixture, block, &restoredOutput);
-            expect (restored.getActiveDynamicMapSourceForTesting() == DynamicMapSource::NewDynamicStateMap);
+            expect (restored.getActiveDynamicMapSourceForTesting() == DynamicMapSource::None);
             expectEquals ((int64_t) restored.getActiveDynamicStateMapForTesting().states[0].stableStateId,
                           (int64_t) lifecycleMap.states[0].stableStateId);
             expect (finiteAndBounded (restoredOutput));
+            expect (firstOutput == restoredOutput, "restored v2 settings render identically");
             expect (restored.getDynamicVerifiedMeasurementForTesting (lifecycleMap.states[0].stableStateId).availability
                     == DynamicMeasurementAvailability::Unavailable,
                     "Verified evidence is a fresh non-serialized runtime sidecar");
@@ -715,7 +652,7 @@ public:
                 output.reserve (fixture.bass.size());
                 driveProcessor (processor, fixture, block, &output);
                 expect (finiteAndBounded (output));
-                expect (processor.getActiveDynamicMapSourceForTesting() == DynamicMapSource::NewDynamicStateMap);
+                expect (processor.getActiveDynamicMapSourceForTesting() == DynamicMapSource::None);
                 if (reference.empty())
                     reference = output;
                 else
@@ -925,70 +862,6 @@ public:
                 expectEquals ((int64_t) result.bytes, (int64_t) 0, "Static: zero allocated bytes");
             }
 
-            beginTest ("Explicit per-scenario allocation coverage: New Dynamic Global-only proves and measures the no-state path");
-            {
-                // A published map needs at least one occupied slot to be treated as
-                // runtime-eligible by the processor; use a real single State but
-                // silence every event so the identity is never recognized and the
-                // selector diagnostics prove it stays on Global throughout.
-                KickLockAudioProcessor processor;
-                prepare (processor, 48000.0, 256);
-                setParameter (processor, "correction_mode", 1.0f);
-                setParameter (processor, "dynamic_strength", 1.0f);
-                auto unreachableMap = makeReleaseMap();
-                unreachableMap.calibration.absoluteDistanceThreshold = 0.001f;
-                unreachableMap.calibration.ambiguityMargin = 0.0005f;
-                expect (processor.publishDynamicStateMapForTesting (unreachableMap));
-                driveProcessor (processor, fixture, 256);
-                const auto proof = processor.getDynamicRuntimeSnapshotForTesting();
-                expect (proof.mapValid && proof.source == DynamicMapSource::NewDynamicStateMap
-                        && proof.activeBranchKind == DynamicSelectorBranchKind::Global,
-                        "Global-only: runtime snapshot proves no persistent branch is ever selected");
-
-                const int channels = juce::jmax (processor.getTotalNumInputChannels(), processor.getTotalNumOutputChannels());
-                juce::AudioBuffer<float> buffer (channels, 256);
-                juce::MidiBuffer midi;
-                int offset = 0;
-                const auto result = measureZeroAllocationCallback (16, [&]
-                {
-                    fillFixtureChannels (buffer, fixture, offset);
-                    offset += 256;
-                    processor.processBlock (buffer, midi);
-                });
-                expectEquals ((int) result.count, 0, "Global-only: zero heap allocations");
-                expectEquals ((int64_t) result.bytes, (int64_t) 0, "Global-only: zero allocated bytes");
-            }
-
-            beginTest ("Explicit per-scenario allocation coverage: persistent State proves and measures the learned-correction path");
-            {
-                KickLockAudioProcessor processor;
-                prepare (processor, 48000.0, 256);
-                setParameter (processor, "correction_mode", 1.0f);
-                setParameter (processor, "dynamic_strength", 1.0f);
-                expect (processor.publishDynamicStateMapForTesting (provenLearnedMap));
-                std::vector<DynamicRuntimeSnapshot> proofSnapshots;
-                proofSnapshots.reserve (fixture.bass.size() / 256 + 1);
-                driveProcessor (processor, fixture, 256, nullptr, &proofSnapshots);
-                const bool sawState = std::any_of (proofSnapshots.begin(), proofSnapshots.end(), [] (const auto& snapshot)
-                {
-                    return snapshot.activeBranchKind == DynamicSelectorBranchKind::State && snapshot.selectedSemanticStateId != 0;
-                });
-                expect (sawState, "persistent State: runtime snapshot history proves a learned State is selected by identity");
-
-                const int channels = juce::jmax (processor.getTotalNumInputChannels(), processor.getTotalNumOutputChannels());
-                juce::AudioBuffer<float> buffer (channels, 256);
-                juce::MidiBuffer midi;
-                int offset = 0;
-                const auto result = measureZeroAllocationCallback (16, [&]
-                {
-                    fillFixtureChannels (buffer, fixture, offset);
-                    offset += 256;
-                    processor.processBlock (buffer, midi);
-                });
-                expectEquals ((int) result.count, 0, "persistent State: zero heap allocations");
-                expectEquals ((int64_t) result.bytes, (int64_t) 0, "persistent State: zero allocated bytes");
-            }
-
             beginTest ("Explicit per-scenario allocation coverage: Service proves and measures the bounded prime/replay path");
             {
                 DynamicProductionRuntime runtime;
@@ -1090,64 +963,6 @@ public:
                 expectEquals ((int64_t) result.bytes, (int64_t) 0, "Ambiguous/Hold: zero allocated bytes");
             }
 
-            beginTest ("Explicit per-scenario allocation coverage: runtime measurement capture proves and measures the worker handoff");
-            {
-                KickLockAudioProcessor processor;
-                prepare (processor, 48000.0, 128);
-                setParameter (processor, "correction_mode", 1.0f);
-                setParameter (processor, "dynamic_strength", 1.0f);
-                expect (processor.publishDynamicStateMapForTesting (generousSingleStateMap (902)));
-                const auto measurementFixture = makeDynamicReleaseFixture (48000.0);
-                driveProcessor (processor, measurementFixture, 128);
-                expect (processor.getDynamicProductionDiagnosticsForTesting().completedObservations > 0,
-                        "measurement capture: runtime diagnostics prove real production observations completed");
-
-                const int channels = juce::jmax (processor.getTotalNumInputChannels(), processor.getTotalNumOutputChannels());
-                juce::AudioBuffer<float> buffer (channels, 128);
-                juce::MidiBuffer midi;
-                int offset = 0;
-                const auto result = measureZeroAllocationCallback (16, [&]
-                {
-                    fillFixtureChannels (buffer, measurementFixture, offset);
-                    offset += 128;
-                    processor.processBlock (buffer, midi);
-                });
-                expectEquals ((int) result.count, 0, "measurement capture: zero heap allocations");
-                expectEquals ((int64_t) result.bytes, (int64_t) 0, "measurement capture: zero allocated bytes");
-            }
-
-            beginTest ("Explicit per-scenario allocation coverage: snapshot publication proves and measures the diagnostic-read path");
-            {
-                KickLockAudioProcessor processor;
-                prepare (processor, 48000.0, 256);
-                setParameter (processor, "correction_mode", 1.0f);
-                expect (processor.publishDynamicStateMapForTesting (makeReleaseMap()));
-                driveProcessor (processor, fixture, 256);
-
-                const int channels = juce::jmax (processor.getTotalNumInputChannels(), processor.getTotalNumOutputChannels());
-                juce::AudioBuffer<float> buffer (channels, 256);
-                juce::MidiBuffer midi;
-                const auto before = processor.getDynamicRuntimeSnapshotForTesting();
-                fillFixtureChannels (buffer, fixture, 0);
-                processor.processBlock (buffer, midi);
-                const auto after = processor.getDynamicRuntimeSnapshotForTesting();
-                expect (after.sequence != before.sequence,
-                        "snapshot publication: runtime snapshot sequence proves it advances every callback");
-
-                int offset = 256;
-                DynamicRuntimeSnapshot latest;
-                const auto result = measureZeroAllocationCallback (16, [&]
-                {
-                    fillFixtureChannels (buffer, fixture, offset);
-                    offset += 256;
-                    processor.processBlock (buffer, midi);
-                    latest = processor.getDynamicRuntimeSnapshotForTesting();
-                });
-                expect (latest.sequence != 0);
-                expectEquals ((int) result.count, 0, "snapshot publication: zero heap allocations");
-                expectEquals ((int64_t) result.bytes, (int64_t) 0, "snapshot publication: zero allocated bytes");
-            }
-
             beginTest ("Explicit per-scenario allocation coverage: processBlockBypassed proves and measures the fixed dry path");
             {
                 KickLockAudioProcessor processor;
@@ -1241,41 +1056,6 @@ public:
             expectGreaterThan (clickScore, kMaximumLocalizedTransitionScore,
                                "deterministic positive-control click exceeds the localized transition threshold");
 
-            beginTest ("Real production transition continuity: Global -> State, State -> Global, and State A -> State B");
-            {
-                const auto transitionFixture = makeDynamicReleaseFixture (48000.0);
-                KickLockAudioProcessor transitionProcessor;
-                prepare (transitionProcessor, 48000.0, 32);
-                setParameter (transitionProcessor, "correction_mode", 1.0f);
-                setParameter (transitionProcessor, "dynamic_strength", 1.0f);
-                expect (transitionProcessor.publishDynamicStateMapForTesting (provenLearnedMap));
-
-                std::vector<float> output;
-                std::vector<DynamicRuntimeSnapshot> snapshots;
-                output.reserve (transitionFixture.bass.size());
-                snapshots.reserve (transitionFixture.bass.size() / 32 + 1);
-                driveProcessor (transitionProcessor, transitionFixture, 32, &output, &snapshots);
-                expect (finiteAndBounded (output));
-
-                const auto globalToState = findBranchTransition (snapshots, DynamicSelectorBranchKind::Global, DynamicSelectorBranchKind::State);
-                expect (globalToState.found, "Global -> State: selector diagnostics must record the transition");
-                if (globalToState.found)
-                    expectLessThan (localizedTransitionScore (output, (int) globalToState.preLatencySample + transitionProcessor.getLatencySamples()),
-                                    kMaximumLocalizedTransitionScore, "Global -> State: real transition stays below the localized click threshold");
-
-                const auto stateToGlobal = findBranchTransition (snapshots, DynamicSelectorBranchKind::State, DynamicSelectorBranchKind::Global);
-                expect (stateToGlobal.found, "State -> Global: selector diagnostics must record the transition");
-                if (stateToGlobal.found)
-                    expectLessThan (localizedTransitionScore (output, (int) stateToGlobal.preLatencySample + transitionProcessor.getLatencySamples()),
-                                    kMaximumLocalizedTransitionScore, "State -> Global: real transition stays below the localized click threshold");
-
-                const auto stateToState = findStateIdentityTransition (snapshots);
-                expect (stateToState.found, "State A -> State B: selector diagnostics must record a direct identity change");
-                if (stateToState.found)
-                    expectLessThan (localizedTransitionScore (output, (int) stateToState.preLatencySample + transitionProcessor.getLatencySamples()),
-                                    kMaximumLocalizedTransitionScore, "State A -> State B: real transition stays below the localized click threshold");
-            }
-
             beginTest ("Real production transition continuity: bypass entry and exit");
             {
                 const auto bypassFixture = makeDynamicReleaseFixture (48000.0);
@@ -1289,9 +1069,7 @@ public:
                 juce::AudioBuffer<float> buffer (channels, 32);
                 juce::MidiBuffer midi;
                 std::vector<float> output;
-                std::vector<DynamicRuntimeSnapshot> snapshots;
                 output.reserve (bypassFixture.bass.size());
-                snapshots.reserve (bypassFixture.bass.size() / 32 + 1);
                 const int totalBlocks = (int) bypassFixture.bass.size() / 32;
                 for (int block = 0; block < totalBlocks; ++block)
                 {
@@ -1303,21 +1081,14 @@ public:
                         bypassProcessor.processBlock (buffer, midi);
                     for (int sample = 0; sample < 32; ++sample)
                         output.push_back (buffer.getSample (0, sample));
-                    snapshots.push_back (bypassProcessor.getDynamicRuntimeSnapshotForTesting());
                 }
                 expect (finiteAndBounded (output));
-
-                const auto entry = findBypassTransition (snapshots, true);
-                expect (entry.found, "bypass entry: runtime snapshot must record bypassActive turning on");
-                if (entry.found)
-                    expectLessThan (localizedTransitionScore (output, (int) entry.preLatencySample + bypassProcessor.getLatencySamples()),
-                                    kMaximumLocalizedTransitionScore, "bypass entry: real transition stays below the localized click threshold");
-
-                const auto exit = findBypassTransition (snapshots, false);
-                expect (exit.found, "bypass exit: runtime snapshot must record bypassActive turning off");
-                if (exit.found)
-                    expectLessThan (localizedTransitionScore (output, (int) exit.preLatencySample + bypassProcessor.getLatencySamples()),
-                                    kMaximumLocalizedTransitionScore, "bypass exit: real transition stays below the localized click threshold");
+                for (int boundary : { totalBlocks / 3, (2 * totalBlocks) / 3 })
+                    expectLessThan (localizedTransitionScore (output, boundary * 32),
+                                    kMaximumLocalizedTransitionScore, "bypass stays below the localized click threshold");
+                const int midpoint = totalBlocks * 16;
+                expectWithinAbsoluteError (output[(size_t) midpoint],
+                    bypassFixture.bass[(size_t) (midpoint - bypassProcessor.getLatencySamples())], 1.0e-6f);
             }
 
             beginTest ("Real production transition continuity: Global -> Service and Service -> State");

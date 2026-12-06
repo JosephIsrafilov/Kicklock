@@ -1,3 +1,5 @@
+# The legacy processor-side Manual State workflow is retired. Its map codec,
+# persistence, and pure transaction tests remain in the two internal suites.
 add_executable(KickLockDspTests
     DspCoreTests.cpp
     DspTestMain.cpp
@@ -36,7 +38,6 @@ add_executable(KickLockDspTests
     CompatibilityRegressionTests.cpp
     DynamicPerformanceGateTests.cpp
     DynamicStateEditTransactionTests.cpp
-    DynamicStateEditProcessorTests.cpp
     DynamicStateEditAuditionTests.cpp
     DynamicRecentUnknownEventsTests.cpp
     DynamicManualTrimConversionTests.cpp
@@ -44,8 +45,6 @@ add_executable(KickLockDspTests
     DynamicStateInspectorHelpersTests.cpp
     DynamicFocusAndRecentUnknownsTests.cpp
     DynamicStateEditPersistenceTests.cpp
-    DynamicStateEditRevertTests.cpp
-    DynamicManualWorkflowE2ETests.cpp
     TestAllocationCounter.cpp
 )
 
@@ -107,7 +106,6 @@ add_executable(KickLockFastTests
     DynamicInputStatusTests.cpp
     CompatibilityRegressionTests.cpp
     DynamicStateEditTransactionTests.cpp
-    DynamicStateEditProcessorTests.cpp
     DynamicStateEditAuditionTests.cpp
     DynamicRecentUnknownEventsTests.cpp
     DynamicManualTrimConversionTests.cpp
@@ -115,8 +113,6 @@ add_executable(KickLockFastTests
     DynamicStateInspectorHelpersTests.cpp
     DynamicFocusAndRecentUnknownsTests.cpp
     DynamicStateEditPersistenceTests.cpp
-    DynamicStateEditRevertTests.cpp
-    DynamicManualWorkflowE2ETests.cpp
     TestAllocationCounter.cpp
 )
 
@@ -158,7 +154,6 @@ set(KICKLOCK_AUDIO_HARNESS_SOURCES
     audio/AudioTestHarness.cpp
     audio/AudioFixtureGenerators.cpp
     DynamicReleaseFixture.cpp
-    TestAllocationCounter.cpp
 )
 
 function(kicklock_add_audio_test target)
@@ -196,16 +191,14 @@ kicklock_add_audio_test(KickLockAudioStressTests AudioStressTests.cpp)
 add_executable(KickLockHostAcceptanceTests
     DspTestMain.cpp
     HostAcceptanceTests.cpp
-    audio/AudioTestHarness.cpp
-    audio/AudioFixtureGenerators.cpp
-    DynamicReleaseFixture.cpp
-    TestAllocationCounter.cpp
 )
 target_include_directories(KickLockHostAcceptanceTests PRIVATE . ../src ../src/dsp ../src/util
     ${CMAKE_BINARY_DIR}/KickLock_artefacts/JuceLibraryCode)
 target_compile_features(KickLockHostAcceptanceTests PRIVATE cxx_std_20)
 target_compile_definitions(KickLockHostAcceptanceTests PRIVATE JUCE_PLUGINHOST_VST3=1
-    KICKLOCK_HOST_VST3_PATH="$<TARGET_FILE_DIR:KickLock_VST3>")
+    KICKLOCK_HOST_VST3_PATH="$<TARGET_GENEX_EVAL:KickLock_VST3,$<TARGET_PROPERTY:KickLock_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>"
+    KICKLOCK_HOST_VST3_MODULE="$<TARGET_FILE:KickLock_VST3>")
+add_dependencies(KickLockHostAcceptanceTests KickLock_VST3)
 target_link_libraries(KickLockHostAcceptanceTests PRIVATE KickLock juce::juce_core juce::juce_dsp
     juce::juce_audio_utils juce::juce_audio_formats juce::juce_audio_processors)
 if(MSVC)
@@ -245,6 +238,8 @@ endif()
 add_test(NAME KickLockAudioSmokeTests COMMAND KickLockAudioSmokeTests)
 add_test(NAME KickLockAudioAcceptanceTests COMMAND KickLockAudioAcceptanceTests)
 add_test(NAME KickLockGuiAcceptanceTests COMMAND KickLockGuiAcceptanceTests)
+set_tests_properties(KickLockGuiAcceptanceTests PROPERTIES
+    ENVIRONMENT "KICKLOCK_UI_PREVIEW_DIR=${CMAKE_BINARY_DIR}/ui-preview")
 
 # State input is supplied by arbitrary hosts and project files. Keep malformed
 # input coverage in its own deterministic executable so its seed and failure

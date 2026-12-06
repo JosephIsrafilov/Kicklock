@@ -47,6 +47,9 @@
 #include "ui/ScopeVisuals.h"
 #include "ui/UiFormatters.h"
 
+#include "dsp/v2/ScopeFrame.h"
+namespace kicklock::v2 { class ProcessorChain; }
+
 class KickLockAudioProcessor : public juce::AudioProcessor,
                                private juce::AudioProcessorValueTreeState::Listener,
                                private juce::Timer
@@ -121,7 +124,29 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
+private:
+    juce::UndoManager parameterUndo;
+public:
     juce::AudioProcessorValueTreeState apvts;
+    juce::UndoManager& getUndoManager() noexcept { return parameterUndo; }
+    bool undo();
+    bool redo();
+    juce::AudioProcessorParameter* getBypassParameter() const override;
+    void applyFactoryPreset(int index);
+    void triggerAutoAlignOnce() noexcept;
+    bool readScopeFrame(kicklock::v2::ScopeFrame& frame) noexcept;
+    int getV2LatencySamples() const noexcept;
+    void syncV2HostLatency();
+    bool getLightTheme() const noexcept { return lightTheme.load(); }
+    void setLightTheme(bool value) noexcept { lightTheme.store(value); }
+    float getUiScale() const noexcept { return uiScale.load(); }
+    void setUiScale(float scale) noexcept;
+    bool getNegativeVZoom() const noexcept { return negativeVZoom.load(); }
+    void setNegativeVZoom(bool value) noexcept { negativeVZoom.store(value); }
+    bool getShowGhost() const noexcept { return showGhost.load(); }
+    void setShowGhost(bool value) noexcept { showGhost.store(value); }
+    bool getShowSum() const noexcept { return showSum.load(); }
+    void setShowSum(bool value) noexcept { showSum.store(value); }
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
     std::atomic<float> correlationPercent { 0.0f };
@@ -579,6 +604,11 @@ private:
     class LearnWorker;
     class DynamicMeasurementWorker;
 
+    std::unique_ptr<kicklock::v2::ProcessorChain> v2Chain;
+    std::atomic<float> uiScale {1};
+    std::atomic<bool> lightTheme {false}, negativeVZoom {false}, showGhost {true}, showSum {false};
+    void processV2Block(juce::AudioBuffer<float>& buffer, bool bypassed);
+
     struct ParameterSnapshot
     {
         float delayMs = 0.0f;
@@ -593,6 +623,7 @@ private:
         bool pitchTrack = false;
         int correctionModeIndex = 0;
         float dynamicStrength = 1.0f;
+        std::array<float, 19> v2Values {};
     };
 
     // Rollback storage for every operation that can change the audible state
@@ -899,7 +930,6 @@ private:
     // sounds like (post-correction in processBlock, post-fixed-delay-only in
     // processBlockBypassed); `sidechainMonoRaw` is the raw, not-yet-latency-
     // aligned sidechain mono sample.
-    void pushMetersScopeAndTransientState (float mainMono, float sidechainMonoRaw) noexcept;
     ParameterSnapshot captureCurrentParameterSnapshot() const;
     void restoreParameterSnapshot (const ParameterSnapshot&);
     // Captures the rollback bundle exactly once (no-op if already valid), so the

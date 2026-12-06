@@ -1,0 +1,44 @@
+#include "KickOnsetDetector.h"
+#include <algorithm>
+#include <cmath>
+
+namespace kicklock::v2
+{
+void KickOnsetDetector::prepare(double sampleRate) noexcept
+{
+    rate = sampleRate;
+    attack = -std::expm1(-1 / (rate * 0.0005));
+    release = -std::expm1(-1 / (rate * 0.005));
+    slow = -std::expm1(-1 / (rate * 0.025));
+    setParameters(-30, 100);
+    reset();
+}
+
+void KickOnsetDetector::reset() noexcept
+{
+    fastLevel = slowLevel = 0;
+    remaining = 0;
+    wasAbove = false;
+}
+
+void KickOnsetDetector::setParameters(double thresholdDb, double retriggerMs) noexcept
+{
+    threshold = std::pow(10.0, std::clamp(thresholdDb, -48.0, 0.0) / 20);
+    hold = static_cast<int>(std::lround(rate * std::clamp(retriggerMs, 20.0, 1000.0) / 1000));
+}
+
+bool KickOnsetDetector::processSample(double left, double right) noexcept
+{
+    const double level = std::abs(0.5 * (left + right));
+    fastLevel += (level > fastLevel ? attack : release) * (level - fastLevel);
+    slowLevel += slow * (level - slowLevel);
+    if (remaining > 0)
+        --remaining;
+    const bool above = fastLevel >= threshold && fastLevel > 1.5 * slowLevel;
+    const bool trigger = above && !wasAbove && remaining == 0;
+    wasAbove = above;
+    if (trigger)
+        remaining = hold;
+    return trigger;
+}
+}

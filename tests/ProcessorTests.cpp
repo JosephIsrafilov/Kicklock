@@ -10,39 +10,41 @@ public:
         beginTest ("Default audio pass-through without sidechain signal");
         {
             KickLockAudioProcessor processor;
-            processor.setRateAndBufferSizeDetails (kSampleRate, 4096);
-            processor.prepareToPlay (kSampleRate, 4096);
+            processor.setRateAndBufferSizeDetails (kSampleRate, 8192);
+            setFloatParam (processor, "v2_align_mode", 2.0f);
+            processor.prepareToPlay (kSampleRate, 8192);
             if (auto* p = processor.apvts.getParameter ("crossover_enable")) p->setValueNotifyingHost (0.0f);
             expect (processor.isBassProcessingNeutral());
 
             juce::AudioBuffer<float> buffer (juce::jmax (processor.getTotalNumInputChannels(),
                                                          processor.getTotalNumOutputChannels()),
-                                             4096);
+                                             8192);
             juce::MidiBuffer midi;
-            fillBass (buffer, 4096);
+            fillBass (buffer, 8192);
 
             processor.processBlock (buffer, midi);
-            expectFixedLatencyOutput (buffer, processor.getLatencySamples(), 2, 4096);
+            expectFixedLatencyOutput (buffer, processor.getLatencySamples(), 2, 8192);
         }
 
         beginTest ("Default audio pass-through with sidechain");
         {
             KickLockAudioProcessor processor;
             processor.enableAllBuses();
-            processor.setRateAndBufferSizeDetails (kSampleRate, 4096);
-            processor.prepareToPlay (kSampleRate, 4096);
+            processor.setRateAndBufferSizeDetails (kSampleRate, 8192);
+            setFloatParam (processor, "v2_align_mode", 2.0f);
+            processor.prepareToPlay (kSampleRate, 8192);
             if (auto* p = processor.apvts.getParameter ("crossover_enable")) p->setValueNotifyingHost (0.0f);
             expect (processor.isBassProcessingNeutral());
 
             juce::AudioBuffer<float> buffer (juce::jmax (processor.getTotalNumInputChannels(),
                                                          processor.getTotalNumOutputChannels()),
-                                             4096);
+                                             8192);
             juce::MidiBuffer midi;
-            fillBass (buffer, 4096);
-            fillKickSidechain (buffer, 4096, 0);
+            fillBass (buffer, 8192);
+            fillKickSidechain (buffer, 8192, 0);
 
             processor.processBlock (buffer, midi);
-            expectFixedLatencyOutput (buffer, processor.getLatencySamples(), 2, 4096);
+            expectFixedLatencyOutput (buffer, processor.getLatencySamples(), 2, 8192);
         }
 
         beginTest ("Kick Punch stays valid through neutral processing");
@@ -213,8 +215,9 @@ public:
         {
             KickLockAudioProcessor processor;
             processor.enableAllBuses();
-            processor.setRateAndBufferSizeDetails (kSampleRate, 4096);
-            processor.prepareToPlay (kSampleRate, 4096);
+            processor.setRateAndBufferSizeDetails (kSampleRate, 8192);
+            setFloatParam (processor, "v2_align_mode", 2.0f);
+            processor.prepareToPlay (kSampleRate, 8192);
             if (auto* p = processor.apvts.getParameter ("crossover_enable")) p->setValueNotifyingHost (0.0f);
 
             setBoolParam (processor, "phaseFilterEnabled", false);
@@ -224,11 +227,11 @@ public:
 
             juce::AudioBuffer<float> firstBuffer (juce::jmax (processor.getTotalNumInputChannels(),
                                                               processor.getTotalNumOutputChannels()),
-                                                  4096);
+                                                  8192);
             juce::MidiBuffer midi;
-            fillBass (firstBuffer, 4096);
+            fillBass (firstBuffer, 8192);
             processor.processBlock (firstBuffer, midi);
-            expectFixedLatencyOutput (firstBuffer, processor.getLatencySamples(), 2, 4096);
+            expectFixedLatencyOutput (firstBuffer, processor.getLatencySamples(), 2, 8192);
 
             setFloatParam (processor, "rotatorFreq", 450.0f);
             setFloatParam (processor, "rotatorQ", 0.5f);
@@ -236,18 +239,19 @@ public:
 
             juce::AudioBuffer<float> secondBuffer (juce::jmax (processor.getTotalNumInputChannels(),
                                                                processor.getTotalNumOutputChannels()),
-                                                   4096);
-            fillBass (secondBuffer, 4096);
+                                                   8192);
+            fillBass (secondBuffer, 8192);
             processor.processBlock (secondBuffer, midi);
-            expectFixedLatencyOutput (secondBuffer, processor.getLatencySamples(), 2, 4096);
+            expectFixedLatencyOutput (secondBuffer, processor.getLatencySamples(), 2, 8192);
         }
 
         beginTest ("Visible phase controls override stale legacy phase controls");
         {
             KickLockAudioProcessor processor;
             processor.enableAllBuses();
-            processor.setRateAndBufferSizeDetails (kSampleRate, 4096);
-            processor.prepareToPlay (kSampleRate, 4096);
+            processor.setRateAndBufferSizeDetails (kSampleRate, 8192);
+            setFloatParam (processor, "v2_align_mode", 2.0f);
+            processor.prepareToPlay (kSampleRate, 8192);
             if (auto* p = processor.apvts.getParameter ("crossover_enable")) p->setValueNotifyingHost (0.0f);
 
             setBoolParam (processor, "phaseFilterEnabled", true);
@@ -260,11 +264,11 @@ public:
 
             juce::AudioBuffer<float> buffer (juce::jmax (processor.getTotalNumInputChannels(),
                                                          processor.getTotalNumOutputChannels()),
-                                             4096);
+                                             8192);
             juce::MidiBuffer midi;
-            fillBass (buffer, 4096);
+            fillBass (buffer, 8192);
             processor.processBlock (buffer, midi);
-            expectFixedLatencyOutput (buffer, processor.getLatencySamples(), 2, 4096);
+            expectFixedLatencyOutput (buffer, processor.getLatencySamples(), 2, 8192);
         }
 
         beginTest ("Legacy phase controls still work when touched last");
@@ -479,33 +483,25 @@ public:
             expectWithinAbsoluteError (rawParam (processor, "polarity_invert"), 1.0f, 1.0e-7f);
         }
 
-        beginTest ("Factory presets expose four programs and apply expected settings");
+        beginTest ("Six v2 factory presets select the expected controls");
         {
             KickLockAudioProcessor processor;
-            processor.setRateAndBufferSizeDetails (kSampleRate, 512);
-            processor.prepareToPlay (kSampleRate, 512);
-            if (auto* p = processor.apvts.getParameter ("crossover_enable")) p->setValueNotifyingHost (0.0f);
-
-            expectEquals (processor.getNumPrograms(), 4);
-            expectEquals (processor.getProgramName (0), juce::String ("Tight EDM"));
-            expectEquals (processor.getProgramName (1), juce::String ("Deep House Sub"));
-            expectEquals (processor.getProgramName (2), juce::String ("Trap 808"));
-            expectEquals (processor.getProgramName (3), juce::String ("Neutral"));
-
-            processor.setCurrentProgram (1);
-            expectEquals (processor.getCurrentProgram(), 1);
-            expectWithinAbsoluteError (rawParam (processor, "allpass_enable"), 1.0f, 1.0e-7f);
-            expectWithinAbsoluteError (rawParam (processor, "allpass_freq"), 55.0f, 0.01f);
-            expectWithinAbsoluteError (rawParam (processor, "rotatorQ"), 2.0f, 0.01f);
-            expectWithinAbsoluteError (rawParam (processor, "rotatorStages"), 1.0f, 1.0e-7f);
-
-            processor.setCurrentProgram (3);
-            expectEquals (processor.getCurrentProgram(), 3);
-            // Delay round-trips through APVTS normalisation (not bit-exact on
-            // arm64); 1e-4 ms is negligible for a +/-20 ms parameter.
-            expectWithinAbsoluteError (rawParam (processor, "delay_ms"), 0.0f, 1.0e-4f);
-            expectWithinAbsoluteError (rawParam (processor, "polarity_invert"), 0.0f, 1.0e-7f);
-            expectWithinAbsoluteError (rawParam (processor, "allpass_enable"), 0.0f, 1.0e-7f);
+            const char* names[] { "EDM Tight", "Psytrance Rolling", "Trap 808 Glide", "Techno Rumble", "Live Zero-Latency", "Neutral" };
+            const float align[] { 0, 0, 0, 1, 0, 2 };
+            const float latency[] { 0, 1, 0, 0, 2, 2 };
+            const float rotation[] { 0, 0, 1, 1, 0, 2 };
+            const float duck[] { 2, 2, 1, 2, 0, 0 };
+            expectEquals (processor.getNumPrograms(), 6);
+            for (int i = 0; i < 6; ++i)
+            {
+                expectEquals (processor.getProgramName (i), juce::String (names[i]));
+                processor.setCurrentProgram (i);
+                expectEquals (processor.getCurrentProgram(), i);
+                expectEquals (rawParam (processor, "v2_align_mode"), align[i]);
+                expectEquals (rawParam (processor, "v2_latency_mode"), latency[i]);
+                expectEquals (rawParam (processor, "v2_rotation_mode"), rotation[i]);
+                expectEquals (rawParam (processor, "v2_duck_mode"), duck[i]);
+            }
         }
 
         beginTest ("Apply Fix enables phase filter and writes rotator settings when recommended");
@@ -825,20 +821,20 @@ public:
             expect (outputsMatch);
         }
 
-        beginTest ("PDC latency headroom is reported to the host (20 ms)");
+        beginTest ("PDC latency is reported to the host (STUDIO 96 ms)");
         {
             KickLockAudioProcessor processor;
             processor.setRateAndBufferSizeDetails (kSampleRate, 512);
             processor.prepareToPlay (kSampleRate, 512);
             if (auto* p = processor.apvts.getParameter ("crossover_enable")) p->setValueNotifyingHost (0.0f);
 
-            const int expectedHeadroom = (int) std::ceil (kSampleRate * 0.020);
+            const int expectedHeadroom = (int) std::lround (kSampleRate * 0.096);
             expectEquals (processor.getLatencySamples(), expectedHeadroom);
         }
 
         beginTest ("Signed delay keeps high-band transient on the fixed PDC delay");
         {
-            const int headroom = (int) std::ceil (kSampleRate * 0.020);
+            const int headroom = (int) std::lround (kSampleRate * 0.096);
 
             auto measurePhysicalDelay = [this] (float userDelayMs) -> int
             {
@@ -889,20 +885,21 @@ public:
         {
             KickLockAudioProcessor processor;
             processor.enableAllBuses();
-            processor.setRateAndBufferSizeDetails (kSampleRate, 4096);
-            processor.prepareToPlay (kSampleRate, 4096);
+            processor.setRateAndBufferSizeDetails (kSampleRate, 8192);
+            setFloatParam (processor, "v2_align_mode", 2.0f);
+            processor.prepareToPlay (kSampleRate, 8192);
             if (auto* p = processor.apvts.getParameter ("crossover_enable")) p->setValueNotifyingHost (0.0f);
 
             juce::AudioBuffer<float> buffer (juce::jmax (processor.getTotalNumInputChannels(),
                                                          processor.getTotalNumOutputChannels()),
-                                             4096);
+                                             8192);
             juce::MidiBuffer midi;
-            fillBass (buffer, 4096);
-            fillKickSidechain (buffer, 4096, 0);
+            fillBass (buffer, 8192);
+            fillKickSidechain (buffer, 8192, 0);
             processor.processBlock (buffer, midi);
 
-            std::vector<float> mainOut (4096, 0.0f), sideOut (4096, 0.0f);
-            const int scopeRead = processor.scopeFifo.readAvailable (mainOut.data(), sideOut.data(), 4096);
+            std::vector<float> mainOut (8192, 0.0f), sideOut (8192, 0.0f);
+            const int scopeRead = processor.scopeFifo.readAvailable (mainOut.data(), sideOut.data(), 8192);
             expectGreaterThan (scopeRead, 0);
 
             bool bassNonZero = false;
@@ -916,8 +913,8 @@ public:
             expect (bassNonZero, "scope fifo carried no bass");
             expect (kickNonZero, "scope fifo carried no kick");
 
-            std::vector<float> rawMainOut (4096, 0.0f), rawSideOut (4096, 0.0f);
-            const int rawScopeRead = processor.rawScopeFifo.readAvailable (rawMainOut.data(), rawSideOut.data(), 4096);
+            std::vector<float> rawMainOut (8192, 0.0f), rawSideOut (8192, 0.0f);
+            const int rawScopeRead = processor.rawScopeFifo.readAvailable (rawMainOut.data(), rawSideOut.data(), 8192);
             expectGreaterThan (rawScopeRead, 0);
 
             bool rawBassNonZero = false;

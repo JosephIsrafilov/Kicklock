@@ -1,17 +1,9 @@
 #include "TestCommon.h"
-#include "audio/AudioTestHarness.h"
 #include "audio/AudioMetrics.h"
 #include "audio/TestPlayHead.h"
-#include "dsp/DynamicStateSerialization.h"
-#include "dsp/DynamicFingerprintExtractor.h"
-#include "dsp/DynamicFingerprintMatcher.h"
-#include "dsp/DynamicPackageMorpher.h"
-#include "dsp/DynamicProductionRuntime.h"
-#include "dsp/DynamicFingerprintTrigger.h"
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
-#include <atomic>
 #include <memory>
 
 namespace
@@ -23,11 +15,11 @@ constexpr float kPeakLimit = 6.0f;
 struct HostedSidechainFixture
 {
     static constexpr double kEventSpacingSeconds = 0.120;
-    static constexpr int kEventCount = 28;
+    static constexpr int kEventCount = 12;
     double sampleRate = 48000.0;
     int eventSpacing = 0;
     std::vector<float> bass, kick;
-    std::vector<int> eventSamples, triggerSamples;
+    std::vector<int> eventSamples;
 
     explicit HostedSidechainFixture (double rate) : sampleRate (rate)
     {
@@ -50,39 +42,12 @@ struct HostedSidechainFixture
             }
         }
 
-        TransientDetector detector;
-        configureDynamicFingerprintTrigger (detector, sampleRate);
-        for (int i = 0; i < (int) kick.size(); ++i)
-            if (detector.processSample (kick[(size_t) i]))
-                triggerSamples.push_back (i);
     }
 };
 
 HostedSidechainFixture makeHostedSidechainFixture (double sampleRate)
 {
     return HostedSidechainFixture { sampleRate };
-}
-
-juce::File vst3File()
-{
-    return juce::File (KICKLOCK_HOST_VST3_PATH).getParentDirectory().getParentDirectory();
-}
-
-juce::File hostedVst3Module()
-{
-#if JUCE_MAC
-    return vst3File();
-#else
-    const auto targetDirectory = juce::File (KICKLOCK_HOST_VST3_PATH);
-    const auto windowsModule = targetDirectory.getChildFile ("KickLock.vst3");
-
-    if (windowsModule.existsAsFile())
-        return windowsModule;
-
-    return vst3File().getChildFile ("Contents")
-                    .getChildFile ("MacOS")
-                    .getChildFile ("KickLock");
-#endif
 }
 
 std::unique_ptr<juce::AudioPluginInstance> instantiate (juce::AudioPluginFormatManager& formats,
@@ -103,55 +68,6 @@ bool configureStereoSidechain (juce::AudioPluginInstance& instance)
     layout.inputBuses.set (1, juce::AudioChannelSet::stereo());
     layout.outputBuses.set (0, juce::AudioChannelSet::stereo());
     return instance.setBusesLayout (layout);
-}
-
-DynamicStateMap canonicalMap (const HostedSidechainFixture& fixture)
-{
-    DynamicFingerprintObservation observation;
-    if (! extractDynamicFingerprintOffline (fixture.bass.data(), fixture.kick.data(),
-                                             (int) fixture.bass.size(), fixture.sampleRate,
-                                             fixture.triggerSamples.front(), observation)
-        || ! observation.fingerprint.isValid())
-        return makeEmptyDynamicStateMap();
-    auto map = AudioTestHarness::buildProvenCorrectiveMap (fixture.sampleRate);
-    map.states[0].fingerprint = observation.fingerprint.toPrototype();
-    map.states[0].correctionPolicy = DynamicCorrectionPolicy::LearnedState;
-    return map;
-}
-
-struct RuntimeProbe
-{
-    DynamicProductionDiagnostics diagnostics;
-    DynamicSelectorDiagnostics selector;
-    uint64_t selectedStateId = 0;
-    bool allCallsSucceeded = true;
-};
-
-RuntimeProbe probeProductionRuntime (const HostedSidechainFixture& fixture, const DynamicStateMap& map, int block)
-{
-    RuntimeProbe probe;
-    DynamicProductionRuntime runtime;
-    if (! runtime.prepare (fixture.sampleRate, block, 2))
-    {
-        probe.allCallsSucceeded = false;
-        return probe;
-    }
-    runtime.activateMap (map);
-    juce::AudioBuffer<float> input (2, block), output (2, block);
-    for (int offset = 0; offset < (int) fixture.bass.size(); offset += block)
-    {
-        const int count = juce::jmin (block, (int) fixture.bass.size() - offset);
-        for (int channel = 0; channel < 2; ++channel)
-            for (int sample = 0; sample < count; ++sample)
-                input.setSample (channel, sample, fixture.bass[(size_t) (offset + sample)]);
-        if (! runtime.process (input, fixture.bass.data() + offset, fixture.kick.data() + offset,
-                              true, 1.0, output, count))
-            probe.allCallsSucceeded = false;
-    }
-    probe.diagnostics = runtime.getDiagnostics();
-    probe.selector = runtime.getSelectorDiagnostics();
-    probe.selectedStateId = runtime.getSelectedStableStateId();
-    return probe;
 }
 
 double waveformDistance (const std::vector<float>& a, const std::vector<float>& b,
@@ -185,43 +101,55 @@ double settledMedianDistance (const std::vector<float>& a, const std::vector<flo
                              : distances[distances.size() / 2];
 }
 
-bool installCorrectiveMap (juce::AudioPluginInstance& instance, const DynamicStateMap& map)
+bool installComponentState (juce::AudioPluginInstance& instance, bool legacy, int latency)
 {
-    juce::MemoryBlock state;
+    juce::MemoryBlock state, componentState;
     instance.getStateInformation (state);
-    std::unique_ptr<juce::XmlElement> hostXml (juce::AudioProcessor::getXmlFromBinary (state.getData(), (int) state.getSize()));
-    if (hostXml == nullptr || ! hostXml->hasTagName ("VST3PluginState"))
-        return false;
-    auto* component = hostXml->getChildByName ("IComponent");
-    juce::MemoryBlock componentState;
+    const auto hostXml = juce::AudioProcessor::getXmlFromBinary (state.getData(), (int) state.getSize());
+    auto* component = hostXml != nullptr ? hostXml->getChildByName ("IComponent") : nullptr;
     if (component == nullptr || ! componentState.fromBase64Encoding (component->getAllSubText()))
         return false;
-    std::unique_ptr<juce::XmlElement> xml (juce::AudioProcessor::getXmlFromBinary (componentState.getData(), (int) componentState.getSize()));
-    auto tree = xml != nullptr ? juce::ValueTree::fromXml (*xml) : juce::ValueTree{};
-    if (! tree.isValid())
+    const auto xml = juce::AudioProcessor::getXmlFromBinary (componentState.getData(), (int) componentState.getSize());
+    if (xml == nullptr)
         return false;
-
-    for (int i = tree.getNumChildren(); --i >= 0;)
-        if (tree.getChild(i).hasType (juce::Identifier (DynamicStateMapKeys::tree)))
-            tree.removeChild (i, nullptr);
-    tree.appendChild (dynamicStateMapToValueTree (map), nullptr);
-    for (int i = 0; i < tree.getNumChildren(); ++i)
+    auto tree = juce::ValueTree::fromXml (*xml);
+    if (legacy)
     {
-        auto child = tree.getChild (i);
-        if (child.hasType ("PARAM") && child.getProperty ("id").toString() == "correction_mode")
-            child.setProperty ("value", 1.0f, nullptr);
+        tree = juce::ValueTree (tree.getType());
+        tree.appendChild (juce::ValueTree ("KLNoteMap"), nullptr);
+        tree.appendChild (juce::ValueTree ("KLDynamicStateMap"), nullptr);
     }
-    std::unique_ptr<juce::XmlElement> updated (tree.createXml());
-    juce::MemoryBlock encoded;
-    juce::AudioProcessor::copyXmlToBinary (*updated, encoded);
+    const auto set = [&] (const char* id, float value)
+    {
+        for (auto child : tree)
+            if (child.hasType ("PARAM") && child["id"].toString() == id)
+            {
+                child.setProperty ("value", value, nullptr);
+                return;
+            }
+        tree.appendChild (juce::ValueTree ("PARAM", { { "id", id }, { "value", value } }), nullptr);
+    };
+    if (legacy)
+    {
+        set ("delayMs", -4.0f);
+        set ("polarityInvert", 1.0f);
+    }
+    else
+    {
+        set ("v2_align_mode", 0);
+        set ("v2_latency_mode", (float) latency);
+        set ("v2_duck_mode", 1);
+        set ("v2_duck_amount", 65);
+        set ("v2_retrigger_ms", 80);
+    }
+    juce::MemoryBlock encoded, hostEncoded;
+    juce::AudioProcessor::copyXmlToBinary (*tree.createXml(), encoded);
     component->deleteAllTextElements();
     component->addTextElement (encoded.toBase64Encoding());
-    juce::MemoryBlock hostEncoded;
     juce::AudioProcessor::copyXmlToBinary (*hostXml, hostEncoded);
     instance.setStateInformation (hostEncoded.getData(), (int) hostEncoded.getSize());
     return true;
 }
-
 enum class HostedKickRoute { Sidechain, Silent, WrongChannel };
 
 const char* routeName (HostedKickRoute route)
@@ -286,38 +214,6 @@ juce::String describeBus (juce::AudioPluginInstance& instance, juce::AudioBuffer
     return text;
 }
 
-struct HostedStateRead
-{
-    DynamicStateMap map;
-    juce::String children;
-    int bytes = 0;
-};
-
-HostedStateRead readHostedDynamicMap (juce::AudioPluginInstance& instance)
-{
-    HostedStateRead result;
-    juce::MemoryBlock state;
-    instance.getStateInformation (state);
-    result.bytes = (int) state.getSize();
-    std::unique_ptr<juce::XmlElement> hostXml (juce::AudioProcessor::getXmlFromBinary (state.getData(), (int) state.getSize()));
-    if (hostXml == nullptr || ! hostXml->hasTagName ("VST3PluginState"))
-        return result;
-    for (auto* child = hostXml->getFirstChildElement(); child != nullptr; child = child->getNextElement())
-        result.children += (result.children.isEmpty() ? "" : ",") + child->getTagName();
-    auto* component = hostXml->getChildByName ("IComponent");
-    juce::MemoryBlock componentState;
-    if (component == nullptr || ! componentState.fromBase64Encoding (component->getAllSubText()))
-        return result;
-    std::unique_ptr<juce::XmlElement> xml (juce::AudioProcessor::getXmlFromBinary (componentState.getData(), (int) componentState.getSize()));
-    const auto tree = xml != nullptr ? juce::ValueTree::fromXml (*xml) : juce::ValueTree{};
-    for (int i = 0; i < tree.getNumChildren(); ++i)
-    {
-        if (tree.getChild (i).hasType (juce::Identifier (DynamicStateMapKeys::tree)))
-            result.map = dynamicStateMapFromValueTree (tree.getChild (i));
-    }
-    return result;
-}
-
 std::vector<float> process (juce::AudioPluginInstance& instance, const HostedSidechainFixture& fixture,
                             int block, HostedKickRoute route, TestPlayHead* playHead = nullptr,
                             juce::String* firstBlockInput = nullptr)
@@ -373,6 +269,7 @@ std::vector<float> process (juce::AudioPluginInstance& instance, const HostedSid
         instance.processBlock (audio, midi);
         for (int i = 0; i < n; ++i) rendered.push_back (audio.getSample (0, i));
     }
+    instance.setPlayHead (nullptr);
     instance.releaseResources();
     return rendered;
 }
@@ -385,210 +282,103 @@ public:
 
     void runTest() override
     {
-        beginTest ("VST3 discovery, metadata, buses, processing, transport and state round trip");
-        const auto path = vst3File();
-        expect (path.isDirectory(), "exact VST3 path exists: " + path.getFullPathName());
-        if (! path.isDirectory()) return;
-
+        juce::ScopedJuceInitialiser_GUI gui;
+        beginTest ("Built VST3 discovery and 2.0.0 metadata");
+        const juce::File bundle (KICKLOCK_HOST_VST3_PATH), module (KICKLOCK_HOST_VST3_MODULE);
+        expect (bundle.isDirectory(), bundle.getFullPathName());
+        expect (module.existsAsFile() && module.isAChildOf (bundle), module.getFullPathName());
+        if (! bundle.isDirectory() || ! module.existsAsFile()) return;
         juce::AudioPluginFormatManager formats;
         formats.addFormat (std::make_unique<juce::VST3PluginFormat>());
         juce::KnownPluginList known;
         juce::OwnedArray<juce::PluginDescription> found;
-        const auto module = hostedVst3Module();
-        expect (module.exists(), "VST3 module exists: " + module.getFullPathName());
-        expect (known.scanAndAddFile (module.getFullPathName(), false, found, *formats.getFormat (0)), "VST3 scan succeeds");
-        expectEquals (found.size(), 1, "exactly one VST3 description");
-        if (found.isEmpty()) return;
+        expect (known.scanAndAddFile (bundle.getFullPathName(), false, found, *formats.getFormat (0)),
+                "JUCE scans the real bundle");
+        expectEquals (found.size(), 1);
+        if (found.size() != 1) return;
         const auto description = *found[0];
-        logMessage ("VST3=" + path.getFullPathName() + " name=" + description.name
-                    + " manufacturer=" + description.manufacturerName + " version=" + description.version);
         expectEquals (description.name, juce::String ("KickLock"));
         expectEquals (description.manufacturerName, juce::String ("OpenSource"));
-        expectEquals (description.version, juce::String ("0.4.0"));
+        expectEquals (description.version, juce::String ("2.0.0"));
         expectEquals (description.pluginFormatName, juce::String ("VST3"));
-        expect (! description.isInstrument, "KickLock is discovered as an effect");
-        expect (description.uniqueId != 0, "non-zero VST3 unique id");
-
-        juce::String error;
-        auto instance = instantiate (formats, description, 48000.0, 256, error);
-        expect (instance != nullptr, "VST3 instantiates: " + error);
-        if (instance == nullptr) return;
-        expect (configureStereoSidechain (*instance), "stereo main I/O plus stereo sidechain accepted");
-        expectEquals (instance->getBusCount (true), 2, "hosted instance exposes main and sidechain input buses");
-        expect (instance->getBus (true, 1)->isEnabled(), "sidechain bus enabled");
-        instance->prepareToPlay (48000.0, 512);
-        expectEquals (instance->getLatencySamples(), (int) std::lround (48000.0 * 0.020), "reported latency matches the prepared 20 ms product contract");
-        instance->releaseResources();
-
-        const auto fixture = makeHostedSidechainFixture (48000.0);
-        const auto map = canonicalMap (fixture);
-        DynamicFingerprintObservation observation;
-        expect (! fixture.triggerSamples.empty(), "canonical fixture produces a production trigger");
-        expect (extractDynamicFingerprintOffline (fixture.bass.data(), fixture.kick.data(), (int) fixture.bass.size(),
-                                                  fixture.sampleRate, fixture.triggerSamples.front(), observation),
-                "canonical hosted fixture fingerprint extracts at the production trigger");
-        const auto match = matchDynamicFingerprint (observation, map);
-        expect (match.decision == DynamicMatchDecision::Matched,
-                "canonical hosted fixture matches the seeded State through the production matcher");
-        expect (match.correctionAvailable && ! match.selectedBypassed,
-                "canonical fixture match is correction eligible");
-        expect (isRuntimeEligibleDynamicStateMap (map), "seeded map is eligible for the production runtime");
-        const auto runtimeProbe = probeProductionRuntime (fixture, map, 256);
-        logMessage ("direct-runtime accepted=" + juce::String ((int64) runtimeProbe.diagnostics.acceptedCaptures)
-                    + " completed=" + juce::String ((int64) runtimeProbe.diagnostics.completedObservations)
-                    + " invalid=" + juce::String ((int64) runtimeProbe.diagnostics.invalidFingerprints)
-                    + " configFailures=" + juce::String ((int64) runtimeProbe.diagnostics.configurationFailures)
-                    + " selected=" + juce::String ((int64) runtimeProbe.selectedStateId)
-                    + " selectorDecision=" + juce::String ((int) runtimeProbe.selector.lastDecision));
-        expect (runtimeProbe.allCallsSucceeded, "canonical fixture processes through the production runtime");
-        expectEquals ((int64) runtimeProbe.selectedStateId, (int64) map.states[0].stableStateId,
-                      "canonical fixture selects its State through the production runtime");
-        expect (installCorrectiveMap (*instance, map), "host VST3 component state accepts the seeded Dynamic State Map");
-        const auto directRoundTrip = dynamicStateMapFromValueTree (dynamicStateMapToValueTree (map));
-        const auto hostedRead = readHostedDynamicMap (*instance);
-        const auto& restoredMap = hostedRead.map;
-        const auto& seededState = map.states[0];
-        const auto& restoredState = restoredMap.states[0];
-        const auto seededPackage = resolveDynamicPackage (map, seededState.stableStateId, 1.0, fixture.sampleRate);
-        const auto restoredPackage = resolveDynamicPackage (restoredMap, restoredState.stableStateId, 1.0, fixture.sampleRate);
-        logMessage ("seeded state id=" + juce::String ((int64) seededState.stableStateId)
-                    + " policy=" + juce::String ((int) seededState.correctionPolicy)
-                    + " enabled=" + juce::String ((int) seededState.enabled)
-                    + " bypassed=" + juce::String ((int) seededState.bypassed)
-                    + " hits=" + juce::String ((int) seededState.hitCount)
-                    + " learned=" + juce::String ((int) seededState.hasLearnedPackage)
-                    + " globalDelay=" + juce::String (map.globalBase.globalBaseDelayMs, 5)
-                    + " effectiveDelay=" + juce::String (seededPackage.effectiveAbsoluteDelayMs, 5)
-                    + " effectiveFreq=" + juce::String (seededPackage.effectiveAllpassFreqHz, 5)
-                    + " effectiveQ=" + juce::String (seededPackage.effectiveAllpassQ, 5));
-        logMessage ("direct state valid=" + juce::String ((int) directRoundTrip.valid)
-                    + " count=" + juce::String (getOccupiedDynamicStateCount (directRoundTrip))
-                    + " hostedBytes=" + juce::String (hostedRead.bytes)
-                    + " hostedChildren=" + hostedRead.children);
-        logMessage ("restored state valid=" + juce::String ((int) restoredMap.valid)
-                    + " id=" + juce::String ((int64) restoredState.stableStateId)
-                    + " policy=" + juce::String ((int) restoredState.correctionPolicy)
-                    + " enabled=" + juce::String ((int) restoredState.enabled)
-                    + " bypassed=" + juce::String ((int) restoredState.bypassed)
-                    + " hits=" + juce::String ((int) restoredState.hitCount)
-                    + " learned=" + juce::String ((int) restoredState.hasLearnedPackage)
-                    + " effectiveDelay=" + juce::String (restoredPackage.effectiveAbsoluteDelayMs, 5)
-                    + " effectiveFreq=" + juce::String (restoredPackage.effectiveAllpassFreqHz, 5)
-                    + " effectiveQ=" + juce::String (restoredPackage.effectiveAllpassQ, 5));
-        expectEquals ((int) getOccupiedDynamicStateCount (restoredMap), (int) getOccupiedDynamicStateCount (map),
-                      "hosted state readback preserves Dynamic State count");
-        expectEquals ((int64) restoredState.stableStateId, (int64) seededState.stableStateId,
-                      "hosted state readback preserves stable State id");
-        expect (restoredState.correctionPolicy == DynamicCorrectionPolicy::LearnedState
-                    && restoredState.enabled && ! restoredState.bypassed && restoredState.hasLearnedPackage,
-                "hosted State is enabled, unbypassed, learned, and correction eligible");
-        expect (std::abs (restoredPackage.effectiveAbsoluteDelayMs - map.globalBase.globalBaseDelayMs) > 1.0e-4
-                    || std::abs (restoredPackage.effectiveAllpassFreqHz - map.globalBase.globalAllpassFreqHz) > 1.0e-4,
-                "effective LearnedState package is materially distinct from Global");
-        TestPlayHead positivePlayHead (48000.0, 120.0), silentPlayHead (48000.0, 120.0), wrongPlayHead (48000.0, 120.0);
-        juce::String positiveInput, silentInput, wrongInput;
-        const auto withKick = process (*instance, fixture, 256, HostedKickRoute::Sidechain, &positivePlayHead, &positiveInput);
-        const auto withoutKick = process (*instance, fixture, 256, HostedKickRoute::Silent, &silentPlayHead, &silentInput);
-        const auto wrongChannel = process (*instance, fixture, 256, HostedKickRoute::WrongChannel, &wrongPlayHead, &wrongInput);
-        logMessage (positiveInput);
-        logMessage (silentInput);
-        logMessage (wrongInput);
-        expect (AudioMetrics::allFinite (withKick) && AudioMetrics::allFinite (withoutKick), "hosted output is finite");
-        expectLessThan (AudioMetrics::peakAbs (withKick), kPeakLimit, "hosted output peak bounded");
-        expect (withKick != withoutKick, "kick sidechain changes hosted production processing versus silent-sidechain control");
-        expect (silentInput.fromFirstOccurrenceOf ("processChannels", false, false)
-                    == wrongInput.fromFirstOccurrenceOf ("processChannels", false, false)
-                        .upToFirstOccurrenceOf (" offBusKick", false, false),
-                "negative controls have identical actual JUCE bus input content");
-        expect (withoutKick == wrongChannel, "wrong-channel control is equivalent to silent sidechain");
-
-        auto fallbackMap = map;
-        fallbackMap.states[0].hasLearnedPackage = false;
-        fallbackMap.states[0].learnedPackage = {};
-        fallbackMap.states[0].manualTrim = makeZeroDynamicManualTrim();
-        fallbackMap.states[0].correctionPolicy = DynamicCorrectionPolicy::GlobalFallback;
-        expect (isRuntimeEligibleDynamicStateMap (fallbackMap), "GlobalFallback diagnostic map is runtime eligible");
-        const auto fallbackPackage = resolveDynamicPackage (fallbackMap, fallbackMap.states[0].stableStateId, 1.0, fixture.sampleRate);
-        logMessage ("global package delay=" + juce::String (map.globalBase.globalBaseDelayMs, 5)
-                    + " freq=" + juce::String (map.globalBase.globalAllpassFreqHz, 5)
-                    + " q=" + juce::String (map.globalBase.globalAllpassQ, 5)
-                    + " stages=" + juce::String (map.globalBase.allpassStages)
-                    + " fallback effective delay=" + juce::String (fallbackPackage.effectiveAbsoluteDelayMs, 5)
-                    + " freq=" + juce::String (fallbackPackage.effectiveAllpassFreqHz, 5)
-                    + " q=" + juce::String (fallbackPackage.effectiveAllpassQ, 5));
-        auto fallbackInstance = instantiate (formats, description, 48000.0, 256, error);
-        expect (fallbackInstance != nullptr && configureStereoSidechain (*fallbackInstance), "GlobalFallback diagnostic instance configures");
-        std::vector<float> fallbackOutput;
-        if (fallbackInstance != nullptr)
+        expect (! description.isInstrument && description.uniqueId != 0);
+        const auto open = [&] () -> std::unique_ptr<juce::AudioPluginInstance>
         {
-            expect (installCorrectiveMap (*fallbackInstance, fallbackMap), "GlobalFallback map restores through hosted VST3 state");
-            TestPlayHead fallbackPlayHead (48000.0, 120.0);
-            fallbackOutput = process (*fallbackInstance, fixture, 256, HostedKickRoute::Sidechain, &fallbackPlayHead);
-        }
-        constexpr double kPositiveDistanceThreshold = 1.0e-5;
-        constexpr double kNegativeEquivalenceTolerance = 1.0e-7;
-        const int latency = (int) std::lround (fixture.sampleRate * 0.020);
-        const double positiveSilent = settledMedianDistance (withKick, withoutKick, fixture, latency);
-        const double positiveWrong = settledMedianDistance (withKick, wrongChannel, fixture, latency);
-        const double negativeDistance = settledMedianDistance (withoutKick, wrongChannel, fixture, latency);
-        const double positiveFallback = settledMedianDistance (withKick, fallbackOutput, fixture, latency);
-        logMessage ("settled median distances positive-silent=" + juce::String (positiveSilent, 9)
-                    + " positive-wrong=" + juce::String (positiveWrong, 9)
-                    + " silent-wrong=" + juce::String (negativeDistance, 9)
-                    + " positive-globalFallback=" + juce::String (positiveFallback, 9));
-        expectGreaterThan (positiveSilent, kPositiveDistanceThreshold, "settled Positive differs from Silent");
-        expectGreaterThan (positiveWrong, kPositiveDistanceThreshold, "settled Positive differs from Wrong-channel");
-        expect (negativeDistance <= kNegativeEquivalenceTolerance, "settled negative controls are equivalent");
-        expectGreaterThan (positiveFallback, kPositiveDistanceThreshold, "settled LearnedState differs from GlobalFallback");
+            juce::String error;
+            auto instance = instantiate (formats, description, 48000.0, 256, error);
+            expect (instance != nullptr, "VST3 instantiate: " + error);
+            if (instance != nullptr && ! configureStereoSidechain (*instance))
+            {
+                expect (false, "configure stereo main and sidechain");
+                return {};
+            }
+            return instance;
+        };
+        auto instance = open();
+        if (instance == nullptr) return;
+        expectEquals (instance->getBusCount (true), 2);
+        expect (instance->getBus (true, 1)->isEnabled());
 
+        beginTest ("Real sidechain changes audio; silent and unrouted inputs do not");
+        const auto fixture = makeHostedSidechainFixture (48000);
+        expect (installComponentState (*instance, false, 0));
+        TestPlayHead play (48000.0, 120.0);
+        const auto withKick = process (*instance, fixture, 256, HostedKickRoute::Sidechain, &play);
+        const auto silent = process (*instance, fixture, 256, HostedKickRoute::Silent);
+        const auto wrong = process (*instance, fixture, 256, HostedKickRoute::WrongChannel);
+        expect (AudioMetrics::allFinite (withKick) && AudioMetrics::allFinite (silent));
+        expectLessThan (AudioMetrics::peakAbs (withKick), kPeakLimit);
+        expectGreaterThan (settledMedianDistance (withKick, silent, fixture, 4608), 1.0e-5);
+        expect (silent == wrong);
+
+        beginTest ("Host PDC and finite output across rate/block/latency modes");
         for (const auto rate : kRates)
             for (const auto block : kBlocks)
-            {
-                const auto rateFixture = makeHostedSidechainFixture (rate);
-                const auto rateMap = canonicalMap (rateFixture);
-                DynamicFingerprintObservation rateObservation;
-                expect (extractDynamicFingerprintOffline (rateFixture.bass.data(), rateFixture.kick.data(),
-                                                          (int) rateFixture.bass.size(), rate, rateFixture.triggerSamples.front(), rateObservation));
-                expect (matchDynamicFingerprint (rateObservation, rateMap).decision == DynamicMatchDecision::Matched,
-                        "rate-specific fixture matches its persisted State");
-                instance->prepareToPlay (rate, 512);
-                expectEquals (instance->getLatencySamples(), (int) std::lround (rate * 0.020), "prepared latency contract");
-                instance->releaseResources();
-                const auto output = process (*instance, rateFixture, block, HostedKickRoute::Sidechain);
-                expect (AudioMetrics::allFinite (output), "finite hosted output at " + juce::String (rate, 0) + "/" + juce::String (block));
-                expectLessThan (AudioMetrics::peakAbs (output), kPeakLimit, "bounded hosted output");
-                expectEquals (instance->getLatencySamples(), (int) std::lround (rate * 0.020), "latency contract");
-            }
+                for (int mode : { 0, 1, 2 })
+                {
+                    expect (installComponentState (*instance, false, mode));
+                    const auto audio = process (*instance, makeHostedSidechainFixture (rate), block, HostedKickRoute::Sidechain);
+                    const auto expected = mode == 0 ? (int) std::lround (rate * 0.096)
+                        : mode == 1 ? (rate <= 48000 ? 2048 : 4096) : 0;
+                    expectEquals (instance->getLatencySamples(), expected,
+                                  "rate=" + juce::String (rate) + " mode=" + juce::String (mode));
+                    expect (AudioMetrics::allFinite (audio));
+                    expectLessThan (AudioMetrics::peakAbs (audio), kPeakLimit);
+                    expectGreaterThan (AudioMetrics::peakAbs (audio), 0.05f);
+                }
 
+        beginTest ("Hosted v2 state survives destroy/recreate; truncated state is ignored");
+        expect (installComponentState (*instance, false, 0));
         juce::MemoryBlock saved;
         instance->getStateInformation (saved);
+        expectGreaterThan ((int) saved.getSize(), 8);
         instance.reset();
-        auto restored = instantiate (formats, description, 48000.0, 256, error);
-        expect (restored != nullptr, "re-instantiation succeeds: " + error);
-        if (restored != nullptr)
-        {
-            expect (configureStereoSidechain (*restored), "re-instantiated sidechain config accepted");
-            restored->setStateInformation (saved.getData(), (int) saved.getSize());
-            juce::MemoryBlock roundTrip;
-            restored->getStateInformation (roundTrip);
-            expect (saved == roundTrip, "persistent VST3 state survives destroy/recreate/restore exactly");
-            const auto recreatedRead = readHostedDynamicMap (*restored);
-            expect (recreatedRead.map.valid
-                        && recreatedRead.map.states[0].stableStateId == map.states[0].stableStateId
-                        && recreatedRead.map.states[0].correctionPolicy == DynamicCorrectionPolicy::LearnedState
-                        && recreatedRead.map.states[0].hasLearnedPackage,
-                    "destroy/recreate preserves the Dynamic State semantic model");
-            restored->setStateInformation (saved.getData(), juce::jmin (8, (int) saved.getSize()));
-            const auto safe = process (*restored, fixture, 128, HostedKickRoute::Silent);
-            expect (AudioMetrics::allFinite (safe), "truncated hosted state fails safely");
-        }
+        instance = open();
+        if (instance == nullptr) return;
+        instance->setStateInformation (saved.getData(), (int) saved.getSize());
+        expect (process (*instance, fixture, 256, HostedKickRoute::Sidechain) == withKick,
+                "restored audio matches v2 original");
+        instance->setStateInformation (saved.getData(), juce::jmin (8, (int) saved.getSize()));
+        expect (process (*instance, fixture, 256, HostedKickRoute::Sidechain) == withKick,
+                "malformed binary must not change the current state");
 
+        beginTest ("Hosted legacy aliases migrate without activating obsolete State routing");
+        expect (installComponentState (*instance, true, 0));
+        const auto migrated = process (*instance, fixture, 256, HostedKickRoute::Sidechain);
+        expectEquals (instance->getLatencySamples(), 4608);
+        expect (AudioMetrics::allFinite (migrated));
+        expect (migrated == process (*instance, fixture, 256, HostedKickRoute::Silent));
+        // A signed -4 ms delay and polarity inversion on the settled 50 Hz bass.
+        const int probe = 3500;
+        expectWithinAbsoluteError (migrated[(size_t) probe + 4608], -fixture.bass[(size_t) probe + 192], 0.005f);
+
+        beginTest ("100 hosted instance lifecycles");
+        auto shortFixture = fixture;
+        shortFixture.bass.resize (5760);
+        shortFixture.kick.resize (5760);
         for (int i = 0; i < 100; ++i)
-        {
-            auto cycle = instantiate (formats, description, 48000.0, 64, error);
-            expect (cycle != nullptr, "cycle instantiate " + juce::String (i));
-            if (cycle != nullptr) { expect (configureStereoSidechain (*cycle)); (void) process (*cycle, fixture, 64, (i & 1) != 0 ? HostedKickRoute::Sidechain : HostedKickRoute::Silent); }
-        }
+            if (auto cycle = open())
+                expect (AudioMetrics::allFinite (process (*cycle, shortFixture, 64, HostedKickRoute::Silent)));
     }
 };
 

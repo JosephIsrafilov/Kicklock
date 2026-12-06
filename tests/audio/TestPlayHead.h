@@ -5,20 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-// =============================================================================
-// TestPlayHead: a host-transport simulator for the real-audio acceptance
-// harness. The production processor (classifyDynamicTransportForNewRuntime())
-// derives every transport decision - stop/start, loop wrap, seek, host reset -
-// purely from what getPlayHead()->getPosition() reports block to block. So the
-// only honest way to exercise those paths end to end is to feed the real
-// processor a real AudioPlayHead whose reported position we script exactly the
-// way a DAW would, never by calling notifyTransportReset() directly.
-//
-// The harness advances this playhead one block at a time. A "transport script"
-// is just the ordered list of positions the host will report; the harness
-// builds it (linear play, a loop region with N wraps, a seek, a stop/start)
-// and this class hands each entry to the processor.
-// =============================================================================
+// Simulated DAW positions for continuous, looped, seek and stop/start audio.
 
 struct TestTransportFrame
 {
@@ -36,10 +23,7 @@ public:
 
     void setFrame (const TestTransportFrame& next) noexcept { frame = next; }
 
-    // Optional loop points, reported to the host position when looping so a
-    // DAW-accurate PositionInfo is presented (the production code keys off the
-    // backward jump + isLooping, but reporting loop points keeps the simulated
-    // host honest and lets future assertions read them back).
+    // Report actual loop points alongside the backward position jump.
     void setLoopRegion (int64_t startSamples, int64_t endSamples) noexcept
     {
         hasLoopRegion = true;
@@ -88,8 +72,6 @@ struct TransportPlan
         TestTransportFrame frame;
         int fixtureReadStart = 0;  // sample index into the fixture bass/kick to read
         int numSamples = 0;
-        int loopIteration = 0;     // 0 for linear; 1.. for each pass through a loop
-        bool firstBlockOfIteration = false;
         bool feedSilence = false; // true while transport is stopped: input is silence, not live audio
     };
 

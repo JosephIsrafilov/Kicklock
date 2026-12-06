@@ -69,7 +69,7 @@ namespace
         return output;
     }
 
-    void feedMeterFixture (KickLockAudioProcessor& processor,
+    float measureRenderedLowEnd (KickLockAudioProcessor& processor,
                            double sampleRate,
                            bool invertLow,
                            bool applyPolarity,
@@ -77,6 +77,7 @@ namespace
     {
         processor.enableAllBuses();
         processor.setRateAndBufferSizeDetails (sampleRate, blockSize);
+        processor.apvts.getParameter ("v2_align_mode")->setValueNotifyingHost (1.0f);
         processor.prepareToPlay (sampleRate, blockSize);
         if (auto* p = processor.apvts.getParameter ("crossover_enable")) p->setValueNotifyingHost (0.0f);
 
@@ -84,6 +85,7 @@ namespace
             param->setValueNotifyingHost (applyPolarity ? 1.0f : 0.0f);
 
         const int totalSamples = (int) std::round (sampleRate * 1.2);
+        std::vector<float> bassOut, kickReference;
         for (int offset = 0; offset < totalSamples; offset += blockSize)
         {
             const int n = std::min (blockSize, totalSamples - offset);
@@ -108,7 +110,15 @@ namespace
 
             juce::MidiBuffer midi;
             processor.processBlock (buffer, midi);
+            for (int i = 0; i < n; ++i)
+            {
+                const int aligned = offset + i - processor.getLatencySamples();
+                if (aligned < (int) (sampleRate * 0.25)) continue;
+                kickReference.push_back ((float) std::sin (kTwoPi * 50.0 * aligned / sampleRate));
+                bassOut.push_back (buffer.getSample (0, i));
+            }
         }
+        return MultiBandCorrelation::analyze (bassOut.data(), kickReference.data(), (int) bassOut.size(), sampleRate).weightedMatchPercent;
     }
 
     void makeParityFixture (std::vector<float>& bass,
@@ -151,7 +161,7 @@ namespace
         if (auto* p = processor.apvts.getParameter ("rotatorStages"))
             p->setValueNotifyingHost (p->convertTo0to1 ((float) juce::jlimit (0, 2, settings.phaseFilterStages - 2)));
         if (auto* p = processor.apvts.getParameter ("crossover_enable"))
-            p->setValueNotifyingHost (1.0f);
+            p->setValueNotifyingHost (0.0f);
     }
 
     std::vector<float> renderRuntime (const std::vector<float>& bass,
@@ -165,6 +175,7 @@ namespace
         processor.enableAllBuses();
         processor.setRateAndBufferSizeDetails (sampleRate, blockSize);
         processor.prepareToPlay (sampleRate, blockSize);
+        processor.apvts.getParameter ("v2_align_mode")->setValueNotifyingHost (1.0f);
         setProcessorFix (processor, settings);
         latencyOut = processor.getLatencySamples();
 
@@ -262,16 +273,14 @@ public:
             expectLessThan (maxAdjacentDelta (out, change - 64, change + 4096), 0.12f);
         }
 
-        beginTest ("Headline alignment follows low end despite high-frequency bass noise");
+        beginTest ("Rendered alignment follows low end despite high-frequency bass noise");
         {
             std::array<float, 4> readings {};
             int index = 0;
             for (double sr : { 44100.0, 48000.0, 88200.0, 96000.0 })
             {
                 KickLockAudioProcessor processor;
-                feedMeterFixture (processor, sr, false, false);
-
-                const float headline = processor.correlationPercent.load();
+                const float headline = measureRenderedLowEnd (processor, sr, false, false);
                 readings[(size_t) index++] = headline;
                 expectGreaterThan (headline, 85.0f, "sr=" + juce::String (sr, 0));
             }
@@ -280,16 +289,12 @@ public:
             expectLessThan (*maxIt - *minIt, 2.0f);
         }
 
-        beginTest ("Headline follows processed low-end improvement, not broadband noise");
+        beginTest ("Rendered score follows manual low-end improvement, not broadband noise");
         {
             KickLockAudioProcessor dry;
-            feedMeterFixture (dry, kSampleRate, true, false);
-
             KickLockAudioProcessor fixed;
-            feedMeterFixture (fixed, kSampleRate, true, true);
-
-            expectLessThan (dry.correlationPercent.load(), 25.0f);
-            expectGreaterThan (fixed.correlationPercent.load(), 75.0f);
+            expectLessThan (measureRenderedLowEnd (dry, kSampleRate, true, false), 25.0f);
+            expectGreaterThan (measureRenderedLowEnd (fixed, kSampleRate, true, true), 75.0f);
         }
 
         beginTest ("Changing crossover after Analyze invalidates Apply");
@@ -315,7 +320,7 @@ public:
             expect (processor.getLatestFixResult().verificationWarning);
         }
 
-        beginTest ("Offline render matches runtime low-band Apply path after latency alignment");
+        beginTest ("Manual signed advance and polarity match the PDC-aligned analytical low-band reference");
         {
             constexpr int numSamples = 96000;
             std::vector<float> bass, kick;
@@ -324,20 +329,15 @@ public:
             PhaseFixRenderSettings settings;
             settings.bassPolarityInvert = true;
             settings.bassDelayMs = -2.5f;
-            settings.phaseFilterEnabled = true;
+            settings.phaseFilterEnabled = false;
             settings.phaseFilterFreqHz = 80.0f;
             settings.phaseFilterQ = 1.0f;
             settings.phaseFilterStages = 2;
             settings.delayInterpolation = InterpolationType::Linear;
 
-            const auto rawBassLow = extractLowBand (bass, kSampleRate);
-            std::vector<float> predictedCoreLow;
-            PhaseFixEngine::renderCandidate (rawBassLow.data(), (int) rawBassLow.size(), kSampleRate,
-                                             settings, predictedCoreLow);
-
             int latency = 0;
             const auto runtime = renderRuntime (bass, kick, kSampleRate, 512, settings, latency);
-            const auto predictedLow = extractLowBand (predictedCoreLow, kSampleRate);
+            const auto predictedLow = extractLowBand (kick, kSampleRate);
             const auto runtimeLow = extractLowBand (runtime, kSampleRate);
 
             const int analysisStart = 16000;

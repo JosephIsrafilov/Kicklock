@@ -41,9 +41,7 @@ if(NOT PLUGINVAL_EXECUTABLE)
          "${pluginval_SOURCE_DIR}/${_pv_name}")
 
     if(NOT _pv_found)
-        message(WARNING "pluginval: could not locate '${_pv_name}' under "
-                        "${pluginval_SOURCE_DIR}; skipping validation target")
-        return()
+        message(FATAL_ERROR "pluginval: could not locate '${_pv_name}' under '${pluginval_SOURCE_DIR}'")
     endif()
 
     list(GET _pv_found 0 PLUGINVAL_EXECUTABLE)
@@ -57,15 +55,8 @@ if(NOT PLUGINVAL_EXECUTABLE)
     endif()
 endif()
 
-# Validate the VST3. On macOS the VST3 is a bundle and pluginval must be pointed
-# at the .vst3 bundle directory ($<TARGET_BUNDLE_DIR>); $<TARGET_FILE> there
-# resolves to the inner Mach-O (Contents/MacOS/KickLock), which pluginval rejects
-# with "No types found". Windows/Linux validate the module file directly.
-if(APPLE)
-    set(_pv_plugin_path "$<TARGET_BUNDLE_DIR:KickLock_VST3>")
-else()
-    set(_pv_plugin_path "$<TARGET_FILE:KickLock_VST3>")
-endif()
+# JUCE publishes the bundle path for this format on all three platforms.
+set(_pv_plugin_path "$<TARGET_GENEX_EVAL:KickLock_VST3,$<TARGET_PROPERTY:KickLock_VST3,JUCE_PLUGIN_ARTEFACT_FILE>>")
 
 add_test(
     NAME pluginval_vst3

@@ -2,15 +2,9 @@
 
 #include "dsp/DynamicLearnFormation.h"
 
-// =============================================================================
-// Phase 12: persistence through the REAL processor mutation API. Existing
-// persistence tests (DynamicStateMapTests.cpp) only ever construct
-// DynamicStateMap values directly and round-trip them through
-// dynamicStateMapToValueTree()/dynamicStateMapFromValueTree(). These tests
-// close the gap: they mutate through applyDynamicStateEdit() (the same path
-// the UI now calls), save via getStateInformation(), reload into a fresh
-// processor via setStateInformation(), and confirm the exact values survive.
-// =============================================================================
+#include "dsp/DynamicStateEditTransaction.h"
+
+// Persist v0.4.0 map payloads without relying on the retired runtime/editor.
 
 namespace
 {
@@ -61,19 +55,12 @@ namespace
         return formDynamicStateMap (hits, context).map;
     }
 
-    void setParameter (KickLockAudioProcessor& processor, const char* id, float value)
-    {
-        if (auto* parameter = processor.apvts.getParameter (id))
-            parameter->setValueNotifyingHost (parameter->convertTo0to1 (value));
-    }
-
     void prepareApplied (KickLockAudioProcessor& processor, const DynamicStateMap& map,
                         double sampleRate = 48000.0, int blockSize = 512)
     {
         processor.enableAllBuses();
         processor.setRateAndBufferSizeDetails (sampleRate, blockSize);
         processor.prepareToPlay (sampleRate, blockSize);
-        setParameter (processor, "correction_mode", 1.0f);
         processor.publishDynamicStateMapForTesting (map);
 
         const int channels = juce::jmax (processor.getTotalNumInputChannels(), processor.getTotalNumOutputChannels());
@@ -81,6 +68,14 @@ namespace
         silence.clear();
         juce::MidiBuffer midi;
         processor.processBlock (silence, midi);
+    }
+
+    DynamicState restoredStateForId (const KickLockAudioProcessor& processor, uint64_t id)
+    {
+        for (const auto& state : processor.getActiveDynamicStateMapForTesting().states)
+            if (state.occupied && state.stableStateId == id)
+                return state;
+        return {};
     }
 
     // Reloads state into a fresh processor prepared at the same rate/block -
@@ -96,9 +91,7 @@ namespace
         restored->prepareToPlay (sampleRate, blockSize);
         restored->setStateInformation (savedState.getData(), (int) savedState.getSize());
 
-        // activeDynamicMapSource (which getDynamicStateForUi() gates on) is
-        // an audio-thread-set atomic - it only updates once a block has
-        // actually been processed, matching how a real host reload behaves.
+        // Drain the restored legacy payload on the audio callback.
         const int channels = juce::jmax (restored->getTotalNumInputChannels(), restored->getTotalNumOutputChannels());
         juce::AudioBuffer<float> silence (channels, blockSize);
         silence.clear();
@@ -116,7 +109,7 @@ public:
 
     void runTest() override
     {
-        beginTest ("A manual trim written via applyDynamicStateEdit survives save/reload exactly");
+        beginTest ("A manual trim in a legacy State survives save/reload exactly");
         {
             KickLockAudioProcessor processor;
             const auto map = twoStateMap();
@@ -125,23 +118,20 @@ public:
             const uint64_t targetId = before.states[0].stableStateId;
             const uint64_t otherId = before.states[1].stableStateId;
 
-            KickLockAudioProcessor::DynamicStateEditRequest request;
-            request.kind = KickLockAudioProcessor::DynamicStateEditKind::SetManualTrim;
-            request.stableStateId = targetId;
-            request.trim = { 1.25f, -3.5f, 0.3f };
-            expect (processor.applyDynamicStateEdit (request).success);
+            const auto edited = setManualTrim (before, targetId, { 1.25f, -3.5f, 0.3f });
+            expect (edited.success && processor.publishDynamicStateMapForTesting (edited.map));
 
             juce::MemoryBlock savedState;
             processor.getStateInformation (savedState);
 
             const auto restored = reloadInFreshProcessor (savedState);
-            const auto restoredState = restored->getDynamicStateForUi (targetId);
+            const auto restoredState = restoredStateForId (*restored, targetId);
             expect (restoredState.occupied);
             expectWithinAbsoluteError (restoredState.manualTrim.delayTrimMs, 1.25f, 1.0e-5f);
             expectWithinAbsoluteError (restoredState.manualTrim.frequencyTrimSemitones, -3.5f, 1.0e-5f);
             expectWithinAbsoluteError (restoredState.manualTrim.logPoleDampingTrim, 0.3f, 1.0e-5f);
 
-            const auto restoredOther = restored->getDynamicStateForUi (otherId);
+            const auto restoredOther = restoredStateForId (*restored, otherId);
             expect (restoredOther.occupied);
             expect (isZeroDynamicManualTrim (restoredOther.manualTrim),
                     "editing one State must not touch the other State's persisted trim");
@@ -155,22 +145,16 @@ public:
             const auto before = processor.getMessageOwnedDynamicStateMapForTesting();
             const uint64_t targetId = before.states[0].stableStateId;
 
-            KickLockAudioProcessor::DynamicStateEditRequest promote;
-            promote.kind = KickLockAudioProcessor::DynamicStateEditKind::PromoteToManual;
-            promote.stableStateId = targetId;
-            expect (processor.applyDynamicStateEdit (promote).success);
-
-            KickLockAudioProcessor::DynamicStateEditRequest trim;
-            trim.kind = KickLockAudioProcessor::DynamicStateEditKind::SetManualTrim;
-            trim.stableStateId = targetId;
-            trim.trim = { -0.75f, 2.0f, -0.2f };
-            expect (processor.applyDynamicStateEdit (trim).success);
+            const auto promoted = promoteToManual (before, targetId);
+            expect (promoted.success);
+            const auto trimmed = setManualTrim (promoted.map, targetId, { -0.75f, 2.0f, -0.2f });
+            expect (trimmed.success && processor.publishDynamicStateMapForTesting (trimmed.map));
 
             juce::MemoryBlock savedState;
             processor.getStateInformation (savedState);
 
             const auto restored = reloadInFreshProcessor (savedState);
-            const auto restoredState = restored->getDynamicStateForUi (targetId);
+            const auto restoredState = restoredStateForId (*restored, targetId);
             expect (restoredState.occupied);
             expect (restoredState.origin == DynamicStateOrigin::Manual);
             expect (restoredState.hasManualBasePackage);
@@ -184,20 +168,20 @@ public:
             const auto map = twoStateMap();
             prepareApplied (processor, map);
 
-            KickLockAudioProcessor::DynamicStateEditRequest create;
-            create.kind = KickLockAudioProcessor::DynamicStateEditKind::CreateManualState;
-            create.creation.fingerprint = editPrototype (0.0f);
-            create.creation.hitCount = 4;
-            create.creation.evidence = DynamicStateEvidence::Stable;
-            const auto createOutcome = processor.applyDynamicStateEdit (create);
-            expect (createOutcome.success);
-            const uint64_t createdId = createOutcome.stableStateId;
+            DynamicManualStateCreationRequest create;
+
+            create.fingerprint = editPrototype (0.0f);
+            create.hitCount = 4;
+            create.evidence = DynamicStateEvidence::Stable;
+            const auto createOutcome = createManualState (map, create);
+            expect (createOutcome.success && processor.publishDynamicStateMapForTesting (createOutcome.map));
+            const uint64_t createdId = map.nextStateId;
 
             juce::MemoryBlock savedState;
             processor.getStateInformation (savedState);
 
             const auto restored = reloadInFreshProcessor (savedState);
-            const auto restoredState = restored->getDynamicStateForUi (createdId);
+            const auto restoredState = restoredStateForId (*restored, createdId);
             expect (restoredState.occupied);
             expect (restoredState.origin == DynamicStateOrigin::Manual);
             expect (restoredState.hasManualBasePackage);
@@ -232,17 +216,14 @@ public:
             const auto before = processor.getMessageOwnedDynamicStateMapForTesting();
             const uint64_t targetId = before.states[0].stableStateId;
 
-            KickLockAudioProcessor::DynamicStateEditRequest bypass;
-            bypass.kind = KickLockAudioProcessor::DynamicStateEditKind::SetBypassed;
-            bypass.stableStateId = targetId;
-            bypass.boolValue = true;
-            expect (processor.applyDynamicStateEdit (bypass).success);
+            const auto bypassed = setBypassed (before, targetId, true);
+            expect (bypassed.success && processor.publishDynamicStateMapForTesting (bypassed.map));
 
             juce::MemoryBlock savedState;
             processor.getStateInformation (savedState);
 
             const auto restored = reloadInFreshProcessor (savedState);
-            const auto restoredState = restored->getDynamicStateForUi (targetId);
+            const auto restoredState = restoredStateForId (*restored, targetId);
             expect (restoredState.occupied);
             expect (restoredState.bypassed);
             expect (restoredState.enabled);

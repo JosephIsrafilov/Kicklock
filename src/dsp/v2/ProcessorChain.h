@@ -1,0 +1,92 @@
+#pragma once
+
+#include "FactoryPresets.h"
+#include "PhaseAlignmentEngine.h"
+#include "KickShapedDucker.h"
+#include "SubMonoProcessor.h"
+#include "PeakMonitorAndGuard.h"
+#include "ScopeFrame.h"
+#include "TripleBuffer.h"
+#include <mutex>
+
+namespace kicklock::v2
+{
+class ProcessorChain final : private juce::Timer, private juce::Thread
+{
+public:
+    struct Manual
+    {
+        float delayMs, frequency, q, crossoverHz;
+        int stages;
+        bool polarity, allpass, crossover;
+    };
+    struct Frame
+    {
+        std::array<float, 2> bass {};
+        float dry = 0, processed = 0, kick = 0;
+        bool present = false;
+    };
+
+    explicit ProcessorChain(juce::AudioProcessor& owner);
+    ~ProcessorChain() override;
+    void bind(juce::AudioProcessorValueTreeState& state);
+    void prepare(double rate, int channels);
+    void stop() noexcept;
+    void beginBlock(double bpm, bool hostBypass, Manual manual) noexcept;
+    Frame process(const float* bass, float kick, bool sidechain) noexcept;
+    int latency() const noexcept { return activeLatency.load(std::memory_order_relaxed); }
+    void syncHostLatency();
+    void triggerAutoAlignOnce() noexcept { autoAlign.store(true, std::memory_order_release); }
+    bool readScope(ScopeFrame& frame) noexcept { return scope.read(frame); }
+
+private:
+    struct Allpass
+    {
+        double z1 = 0, z2 = 0;
+        double tick(double x, const std::array<double, 5>& coefficients) noexcept;
+    };
+    struct ScopeSample { float kick, dry, wet, gain; };
+    void timerCallback() override;
+    void run() override;
+    void updateControls() noexcept;
+    void storeScope(ScopeSample sample, bool present) noexcept;
+    void publishScope(bool present, bool triggerLocked) noexcept;
+
+    juce::AudioProcessor& processor;
+    std::array<PhaseAlignmentEngine, 3> engines;
+    std::array<std::atomic<float>*, ParamCount> parameters {};
+    std::array<juce::SmoothedValue<float>, ParamCount> smoothed;
+    ParameterValues controls = parameterDefaults;
+    KickShapedDucker ducker;
+    SubMonoProcessor mono;
+    PeakMonitorAndGuard peak;
+    ClicklessBypass bypass, polarityFade, allpassFade;
+    juce::SmoothedValue<double> manualDelay;
+    juce::dsp::LinkwitzRileyFilter<double> manualLow, nominalLow;
+    std::array<std::array<Allpass, 4>, 2> rotation {};
+    std::array<double, 5> coefficients {1, 0, 0, 0, 0};
+    std::array<std::vector<float>, 2> dryLines, manualLines, advanceLines;
+    Manual overrides {};
+    double rate = 48000, tempo = 120, scopeClock = 0;
+    int channels = 0, mode = 0, controlCountdown = 0, write = 0, manualWrite = 0;
+    int hold = 0, seenHits = 0, onsetDelay = -1, scopeWrite = 0, captureWrite = 0;
+    int scopeTicks = 0;
+    float configuredManualCrossover = 0;
+    bool forcedBypass = false, capturing = false;
+    std::uint64_t sequence = 0;
+    std::uint32_t hitSequence = 0;
+    std::int64_t reportedDecision = -1;
+    std::array<std::int64_t, 8> clashOnsets {};
+    std::atomic<int> activeLatency {0};
+    std::atomic<bool> autoAlign {false};
+    std::array<ScopeSample, kScopeSamples> scopeRing {};
+    ScopeFrame capture {};
+    TripleBuffer<ScopeFrame> scope;
+    using TaperBasis = SubTaperAllPassFIR::Basis;
+    std::mutex timerMutex;
+    juce::WaitableEvent taperChanged;
+    std::atomic<TaperBasis*> pendingTaper {nullptr}, retiredTaper {nullptr};
+    float initialTaper = 120;
+    std::atomic<float> requestedTaper {120};
+};
+}

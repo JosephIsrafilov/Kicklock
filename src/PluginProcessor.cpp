@@ -1,4 +1,5 @@
 #include "PluginProcessor.h"
+#include "dsp/v2/ProcessorChain.h"
 #include "PluginEditor.h"
 #include "dsp/FrequencyDomainPhaseRefiner.h"
 #include "dsp/HitConsensus.h"
@@ -807,7 +808,9 @@ KickLockAudioProcessor::KickLockAudioProcessor()
               .withInput("Sidechain Input", juce::AudioChannelSet::stereo(),
                          true)
               .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts(*this, nullptr, "PARAMETERS", createParameterLayout()) {
+      apvts(*this, &parameterUndo, "PARAMETERS", createParameterLayout()) {
+  v2Chain = std::make_unique<kicklock::v2::ProcessorChain>(*this);
+  v2Chain->bind(apvts);
   delayMsParam = apvts.getRawParameterValue("delay_ms");
   delayMsLegacyParam = apvts.getRawParameterValue("delayMs");
   delayInterpParam = apvts.getRawParameterValue("delayInterp");
@@ -840,6 +843,7 @@ KickLockAudioProcessor::KickLockAudioProcessor()
 }
 
 KickLockAudioProcessor::~KickLockAudioProcessor() {
+  v2Chain->stop();
   stopTimer();
   {
     const std::lock_guard<std::mutex> lock (mapTimerCallbackMutex);
@@ -1128,6 +1132,7 @@ KickLockAudioProcessor::createParameterLayout() {
       juce::AudioParameterFloatAttributes().withStringFromValueFunction(
           wholeHzText)));
 
+  kicklock::v2::addParameters(layout);
   return layout;
 }
 
@@ -1143,7 +1148,7 @@ void KickLockAudioProcessor::prepareToPlay(double sampleRate,
 
   multibandCore.prepare(sampleRate, samplesPerBlock, numChannels, 20.0f);
   const auto maxDelaySamples = multibandCore.reportLatencySamples();
-  setLatencySamples(maxDelaySamples);
+
 
   if (autoAlignEngine != nullptr)
     autoAlignEngine->prepare(sampleRate);
@@ -1378,9 +1383,10 @@ void KickLockAudioProcessor::prepareToPlay(double sampleRate,
   const auto state = analyzeState.load(std::memory_order_acquire);
   if (!analyzeStateIsBusy(state))
     analyzeState.store(AnalyzeState::Idle, std::memory_order_release);
+  v2Chain->prepare(sampleRate, numChannels);
 }
 
-void KickLockAudioProcessor::releaseResources() {}
+void KickLockAudioProcessor::releaseResources() { v2Chain->stop(); }
 
 bool KickLockAudioProcessor::isSidechainBusActive(
     const juce::AudioBuffer<float> &sidechainBuffer) const noexcept {
@@ -1569,196 +1575,6 @@ void KickLockAudioProcessor::updateActivityAndSignalState(
                               (readyNow || materialReadyHoldSamples > 0));
 }
 
-void KickLockAudioProcessor::pushMetersScopeAndTransientState(
-    float mainMono, float sidechainMonoRaw) noexcept {
-  processedMeterSidechainDelay.pushSample(0, sidechainMonoRaw);
-  const float meteredSidechainMono =
-      processedMeterSidechainDelay.popSample(0, (float)getLatencySamples());
-  const float processedBassLow =
-      processedBassLowpass.processSample(0, mainMono);
-  const float alignedKickLow =
-      processedKickLowpass.processSample(0, meteredSidechainMono);
-
-  // Trigger mostly from the aligned low/body lane, with a small full-band
-  // sidechain component so sharp kick attacks can re-arm on top of long 808
-  // tails. The captured waveform remains full-band for visual truth.
-  const float triggerKick =
-      0.80f * alignedKickLow + 0.20f * meteredSidechainMono;
-  const bool transientDetected = transientDetector.processSample(triggerKick);
-
-  if (++processedMeterDecimationCounter >= meterDecimationFactor) {
-    processedMeterDecimationCounter = 0;
-    processedMultiBandMeter.pushSample(processedBassLow, alignedKickLow);
-  }
-  hitCapture.pushSample(mainMono, meteredSidechainMono, transientDetected);
-  transientPunchMeter.pushSample(alignedKickLow, processedBassLow,
-                                 transientDetected);
-
-  // Decimate the scope feed only: the meter still sees every sample, but the
-  // UI keeps a slower, longer history for the musical grid. The triggered
-  // view no longer needs trigger markers here — it assembles the
-  // HitCaptureBuffer's full-rate progressive sweep stream instead, which is
-  // sample-accurate by construction.
-  if (++scopeDecimationCounter >= scopeDecimationFactor) {
-    scopeDecimationCounter = 0;
-    scopeFifo.pushSample(mainMono, meteredSidechainMono);
-  }
-}
-
-void KickLockAudioProcessor::processBlockBypassed(
-    juce::AudioBuffer<float> &buffer, juce::MidiBuffer &) {
-  juce::ScopedNoDenormals noDenormals;
-  serviceLearnAudioCommands();
-  drainPendingMapUpdates();
-  drainDynamicMapUpdates();
-  dynamicNoteState.reset();
-  dynamicFallbackActive.store(false, std::memory_order_release);
-  dynamicMapStale.store(false, std::memory_order_release);
-  activeMidiNote.store(-1, std::memory_order_release);
-
-  auto mainBuffer = getBusBuffer(buffer, true, 0);
-  auto sidechainBuffer = getBusBuffer(buffer, true, 1);
-
-  // Bypass must not kill diagnostic observation: whenever the host still
-  // routes a sidechain, keep the same capture/metering/transient/Kick-Punch
-  // path alive that processBlock() runs, even though the corrective DSP
-  // below is skipped (a fixed-delay passthrough only, to preserve PDC).
-  const bool hasSidechain = isSidechainBusActive(sidechainBuffer);
-  sidechainReferenceAvailable.store(hasSidechain);
-  scopeFifo.setChannelCounts (mainBuffer.getNumChannels(),
-                              hasSidechain ? sidechainBuffer.getNumChannels() : 0);
-  rawScopeFifo.setChannelCounts (mainBuffer.getNumChannels(),
-                                 hasSidechain ? sidechainBuffer.getNumChannels() : 0);
-
-  const int numSamples = mainBuffer.getNumSamples();
-  BlockObservationStats observationStats;
-
-  // Track the crossover cutoff here too: processObservationCapture() low-passes
-  // the raw bass/kick it hands to the Analyze capture with rawBassLowpass /
-  // rawKickLowpass, but only processBlock() ever set their cutoff. Under host
-  // bypass the Analyze capture was therefore filtered at whatever cutoff was
-  // last active (the JUCE default on a fresh instance), skewing the analysis.
-  const float crossoverHz =
-      crossoverFreqParam != nullptr ? crossoverFreqParam->load() : 150.0f;
-  if (std::abs(crossoverHz - lastPublishedCrossoverHz) > 0.01f) {
-    rawBassLowpass.setCutoffFrequency(crossoverHz);
-    rawKickLowpass.setCutoffFrequency(crossoverHz);
-    analysisBassCrossoverSim.setCutoffFrequency(crossoverHz);
-    lastPublishedCrossoverHz = crossoverHz;
-  }
-
-  processObservationCapture(mainBuffer, sidechainBuffer, hasSidechain,
-                            numSamples, observationStats);
-  updateActivityAndSignalState(hasSidechain, observationStats, numSamples);
-
-  // Bypass shadow policy: when New Dynamic would be the active source, advance
-  // the runtime (capture, matcher, scheduler, hot branches) with the real input
-  // but DISCARD its corrective output, so hot-branch and timestamp continuity is
-  // preserved and unbypass never replays stale pre-bypass history. The audible
-  // output remains the fixed 20 ms delayed dry path below, and the New selection
-  // diagnostics stay at their bypass defaults (published only when audible).
-  {
-    const auto bypassCorrectionMode =
-        correctionModeParam != nullptr && correctionModeParam->load() > 0.5f
-            ? CorrectionMode::Dynamic : CorrectionMode::Static;
-    DynamicMapSource bypassSource = DynamicMapSource::None;
-    if (bypassCorrectionMode == CorrectionMode::Dynamic)
-      bypassSource = resolveDynamicMapSource(activeDynamicStateMap, activeNoteMap);
-    const bool shadowNew = bypassCorrectionMode == CorrectionMode::Dynamic
-        && bypassSource == DynamicMapSource::NewDynamicStateMap
-        && dynamicRuntime.isPrepared()
-        && mainBuffer.getNumChannels() >= dynamicRuntimeChannels;
-    activeDynamicMapSource.store(bypassCorrectionMode == CorrectionMode::Dynamic
-                                     ? bypassSource : DynamicMapSource::None,
-                                 std::memory_order_release);
-    if (shadowNew)
-      renderNewDynamicRuntime(mainBuffer, sidechainBuffer, hasSidechain, numSamples,
-                              /*shadowOnly=*/true);
-    lastBlockUsedNewDynamic = shadowNew;
-  }
-
-  // Under bypass the dry relationship is what the user hears.
-  liveMatchValid.store(hasSidechain && dryMultiBandMeter.hasSignal());
-
-  const auto numChannels = juce::jmin(2, mainBuffer.getNumChannels());
-  const auto fixedDelay = (float)getLatencySamples();
-  const int sidechainChannels = sidechainBuffer.getNumChannels();
-
-  float* mainWrite[2] = {
-      numChannels > 0 ? mainBuffer.getWritePointer(0) : nullptr,
-      numChannels > 1 ? mainBuffer.getWritePointer(1) : nullptr
-  };
-  const float* scRead[2] = {
-      sidechainChannels > 0 ? sidechainBuffer.getReadPointer(0) : nullptr,
-      sidechainChannels > 1 ? sidechainBuffer.getReadPointer(1) : nullptr
-  };
-
-  for (int i = 0; i < numSamples; ++i) {
-    float mainSum = 0.0f;
-    for (int ch = 0; ch < numChannels; ++ch) {
-      bypassDelay.pushSample(ch, mainWrite[ch][i]);
-      const float out = bypassDelay.popSample(ch, fixedDelay);
-      mainWrite[ch][i] = out;
-      mainSum += out;
-    }
-
-    for (int ch = numChannels; ch < 2; ++ch) {
-      bypassDelay.pushSample(ch, 0.0f);
-      (void)bypassDelay.popSample(ch, fixedDelay);
-    }
-
-    if (hasSidechain) {
-      const float mainMono =
-          numChannels > 0 ? mainSum / (float)numChannels : 0.0f;
-
-      float sidechainSum = 0.0f;
-      if (scRead[0] != nullptr) sidechainSum += scRead[0][i];
-      if (scRead[1] != nullptr) sidechainSum += scRead[1][i];
-      for (int ch = 2; ch < sidechainChannels; ++ch)
-        sidechainSum += sidechainBuffer.getSample(ch, i);
-      const float sidechainMono = sidechainChannels > 0
-                                      ? sidechainSum / (float)sidechainChannels
-                                      : 0.0f;
-
-      pushMetersScopeAndTransientState(mainMono, sidechainMono);
-      if (spectrumCaptureEnabled.load(std::memory_order_relaxed)) {
-        const float rawBassL = numChannels > 0 ? mainWrite[0][i] : 0.0f;
-        const float rawBassR = numChannels > 1 ? mainWrite[1][i] : rawBassL;
-        const float sideRawL = scRead[0] != nullptr ? scRead[0][i] : 0.0f;
-        const float sideRawR = scRead[1] != nullptr ? scRead[1][i] : sideRawL;
-
-        spectrumSidechainDelay.pushSample (0, sideRawL);
-        spectrumSidechainDelay.pushSample (1, sideRawR);
-        const float alignedKickL = spectrumSidechainDelay.popSample (0, (float) getLatencySamples());
-        const float alignedKickR = spectrumSidechainDelay.popSample (1, (float) getLatencySamples());
-
-        spectrumFifo.pushSample (rawBassL, rawBassR, alignedKickL, alignedKickR,
-                                 juce::jlimit (0, 2, numChannels),
-                                 juce::jlimit (0, 2, sidechainChannels));
-      }
-    }
-  }
-
-  if (!hasSidechain)
-    realtimeCorrelation.store(0.0f);
-
-  for (auto channel = getTotalNumInputChannels();
-       channel < getTotalNumOutputChannels(); ++channel)
-    buffer.clear(channel, 0, buffer.getNumSamples());
-
-  // Phase 9 / Section 19 bypass policy: shadow rendering may have completed
-  // captures, but the audible output stays the fixed dry delay, so those
-  // captures must never be published as verified correction - drain and
-  // discard them (never overwrite an in-flight slot, never block audio) and
-  // publish the snapshot with bypassActive=true instead.
-  {
-    DynamicRuntimeMeasurementCaptureResult discardedCapture;
-    while (dynamicRuntime.takeCompletedMeasurementCapture(discardedCapture)) {}
-  }
-  drainDynamicMeasurementScores();
-  publishDynamicRuntimeSnapshot(hasSidechain, /*bypassActive=*/true);
-}
-
 bool KickLockAudioProcessor::isBusesLayoutSupported(
     const BusesLayout &layouts) const {
   const auto mainIn = layouts.getMainInputChannelSet();
@@ -1794,383 +1610,6 @@ bool KickLockAudioProcessor::isBassProcessingNeutral() const noexcept {
          !getEffectivePolarityInvert() && !getEffectivePhaseFilterEnabled();
 }
 
-void KickLockAudioProcessor::processBlock(juce::AudioBuffer<float> &buffer,
-                                           juce::MidiBuffer &) {
-  juce::ScopedNoDenormals noDenormals;
-  serviceLearnAudioCommands();
-  drainPendingMapUpdates();
-  drainDynamicMapUpdates();
-
-  bool bpmDetected = false;
-  float bpmValue = 0.0f;
-
-  if (auto *currentPlayHead = getPlayHead()) {
-    if (const auto position = currentPlayHead->getPosition()) {
-      if (const auto bpm = position->getBpm()) {
-        bpmValue = (float)*bpm;
-        bpmDetected = bpmValue > 0.0f;
-      }
-    }
-  }
-
-  tempoAvailable.store(bpmDetected);
-  latestBpm.store(bpmDetected ? bpmValue : 0.0f);
-
-  const auto totalNumInputChannels = getTotalNumInputChannels();
-  const auto totalNumOutputChannels = getTotalNumOutputChannels();
-
-  // Clear any output channels that don't have a corresponding input,
-  // since buffers may contain garbage.
-  for (auto channel = totalNumInputChannels; channel < totalNumOutputChannels;
-       ++channel)
-    buffer.clear(channel, 0, buffer.getNumSamples());
-
-  auto mainBuffer = getBusBuffer(buffer, true, 0);
-  auto sidechainBuffer = getBusBuffer(buffer, true, 1);
-
-  const bool hasSidechain = isSidechainBusActive(sidechainBuffer);
-  sidechainReferenceAvailable.store(hasSidechain);
-  scopeFifo.setChannelCounts (mainBuffer.getNumChannels(),
-                              hasSidechain ? sidechainBuffer.getNumChannels() : 0);
-  rawScopeFifo.setChannelCounts (mainBuffer.getNumChannels(),
-                                 hasSidechain ? sidechainBuffer.getNumChannels() : 0);
-
-  const int numSamples = mainBuffer.getNumSamples();
-
-  // ==========================================
-  // CABLE 1: Raw UI Feed (Decoupled Visuals)
-  // ==========================================
-  // Push raw, un-filtered, un-shifted audio directly to the UI scope
-  if (hasSidechain) {
-    const int mainChannels = mainBuffer.getNumChannels();
-    const int sidechainChannels = sidechainBuffer.getNumChannels();
-    const float mainNorm = mainChannels > 0 ? 1.0f / (float)mainChannels : 0.0f;
-    const float scNorm =
-        sidechainChannels > 0 ? 1.0f / (float)sidechainChannels : 0.0f;
-    const float* mainPtrs[2] = {
-        mainChannels > 0 ? mainBuffer.getReadPointer(0) : nullptr,
-        mainChannels > 1 ? mainBuffer.getReadPointer(1) : nullptr};
-    const float* scPtrs[2] = {
-        sidechainChannels > 0 ? sidechainBuffer.getReadPointer(0) : nullptr,
-        sidechainChannels > 1 ? sidechainBuffer.getReadPointer(1) : nullptr};
-        
-    float* scMonoWrite = sidechainMonoScratch.getWritePointer(0);
-
-    for (int i = 0; i < numSamples; ++i) {
-      float mSum = 0.0f;
-      if (mainPtrs[0] != nullptr)
-        mSum += mainPtrs[0][i];
-      if (mainPtrs[1] != nullptr)
-        mSum += mainPtrs[1][i];
-      for (int ch = 2; ch < mainChannels; ++ch)
-        mSum += mainBuffer.getSample(ch, i);
-      const float mainMono = mSum * mainNorm;
-
-      float sSum = 0.0f;
-      if (scPtrs[0] != nullptr)
-        sSum += scPtrs[0][i];
-      if (scPtrs[1] != nullptr)
-        sSum += scPtrs[1][i];
-      for (int ch = 2; ch < sidechainChannels; ++ch)
-        sSum += sidechainBuffer.getSample(ch, i);
-      const float sidechainMono = sSum * scNorm;
-      scMonoWrite[i] = sidechainMono;
-
-      if (++rawScopeDecimationCounter >= scopeDecimationFactor) {
-        rawScopeDecimationCounter = 0;
-        rawScopeFifo.pushSample(mainMono, sidechainMono);
-      }
-    }
-  }
-
-  // ==========================================
-  // CABLE 2: The Analysis Feed (Smoothed)
-  // ==========================================
-  const int numCh = juce::jmin((int)analysisBuffer.getNumChannels(),
-                               mainBuffer.getNumChannels());
-  for (int ch = 0; ch < numCh; ++ch)
-    analysisBuffer.copyFrom(ch, 0, mainBuffer, ch, 0, numSamples);
-
-  BlockObservationStats observationStats;
-
-  const float delayMs = getEffectiveDelayMs();
-  const bool polarityInvert = getEffectivePolarityInvert();
-  float runtimeDelayMs = delayMs;
-  bool runtimePolarityInvert = polarityInvert;
-  const bool phaseFilterEnabled = getEffectivePhaseFilterEnabled();
-  const float manualAllpassFreq = getEffectiveAllpassFreqHz();
-  float allpassFreq = manualAllpassFreq;
-  float allpassQ =
-      rotatorQParam != nullptr ? rotatorQParam->load() : 0.70710678f;
-  int allpassStages =
-      2 +
-      (rotatorStagesParam != nullptr
-           ? juce::jlimit(0, 2, (int)std::lround(rotatorStagesParam->load()))
-           : 0);
-  const bool crossoverEnable = crossoverEnableParamRaw == nullptr ||
-                               crossoverEnableParamRaw->load() > 0.5f;
-  const float crossoverHz = crossoverFreqParam != nullptr ? crossoverFreqParam->load() : 150.0f;
-  const int delayInterpolationIndex = delayInterpParam != nullptr
-                                        ? juce::jlimit(0, 1, (int) std::lround(delayInterpParam->load()))
-                                        : 0;
-  const auto correctionMode = correctionModeParam != nullptr && correctionModeParam->load() > 0.5f
-                                ? CorrectionMode::Dynamic : CorrectionMode::Static;
-
-  // Dynamic mode uses the tracker only for note selection. Static mode keeps
-  // the established Pitch Follow frequency override. Neither path writes an
-  // APVTS parameter from the audio thread.
-  const float trackedHz = pitchTracker.getFrequencyHz();
-  trackedBassHz.store(trackedHz);
-
-  // Phase 7 source arbitration. Static bypasses Dynamic arbitration entirely.
-  // In Dynamic, priority is New DynamicStateMap > Legacy KLNoteMap > None, via
-  // resolveDynamicMapSource(). The New runtime path owns its own global base and
-  // selection and does not run the Static/Legacy MultibandPhaseCore correction.
-  DynamicMapSource dynamicSource = DynamicMapSource::None;
-  if (correctionMode == CorrectionMode::Dynamic)
-    dynamicSource = resolveDynamicMapSource(activeDynamicStateMap, activeNoteMap);
-  const bool useNewDynamic = correctionMode == CorrectionMode::Dynamic
-      && dynamicSource == DynamicMapSource::NewDynamicStateMap
-      && dynamicRuntime.isPrepared()
-      && mainBuffer.getNumChannels() >= dynamicRuntimeChannels;
-  activeDynamicMapSource.store(correctionMode == CorrectionMode::Dynamic
-                                   ? dynamicSource : DynamicMapSource::None,
-                               std::memory_order_release);
-
-  float allpassSmoothingSeconds = 0.030f;
-  if (useNewDynamic) {
-    // The New Dynamic runtime owns global base + selection; it is rendered
-    // below in place of the Static/Legacy MultibandPhaseCore path, and it
-    // publishes its own dynamicFallbackActive/activeMidiNote diagnostics.
-  } else if (correctionMode == CorrectionMode::Static) {
-    const bool pitchFollowActive = pitchTrackParam != nullptr &&
-                                   pitchTrackParam->load() > 0.5f &&
-                                   phaseFilterEnabled && trackedHz > 0.0f;
-    if (pitchFollowActive)
-      allpassFreq = juce::jlimit(20.0f, 500.0f, trackedHz);
-    dynamicNoteState.reset();
-    dynamicFallbackActive.store(false, std::memory_order_release);
-    dynamicMapStale.store(false, std::memory_order_release);
-    activeMidiNote.store(-1, std::memory_order_release);
-  } else if (!phaseFilterEnabled) {
-    dynamicNoteState.reset();
-    dynamicFallbackActive.store(false, std::memory_order_release);
-    dynamicMapStale.store(false, std::memory_order_release);
-    activeMidiNote.store(-1, std::memory_order_release);
-  } else {
-    const auto base = readCurrentRuntimeBaseSettings(delayMs, polarityInvert, crossoverEnable,
-                                                      crossoverHz, allpassStages, delayInterpolationIndex);
-    ConflictFingerprint freshFingerprint;
-    const auto* fingerprint = runtimeFingerprintCapture.takeCompleted (freshFingerprint)
-                                ? &freshFingerprint : nullptr;
-    const auto selected = selectDynamicRuntime(
-        activeNoteMap, base, manualAllpassFreq, allpassQ, trackedHz,
-        dynamicStrengthParam != nullptr ? dynamicStrengthParam->load() : 1.0f,
-        numSamples, dynamicSilenceResetSamples, dynamicNoteState, fingerprint);
-    allpassFreq = selected.targetFreqHz;
-    allpassQ = selected.targetQ;
-    runtimeDelayMs = selected.targetDelayMs;
-    runtimePolarityInvert = selected.targetPolarityInvert;
-    allpassStages = selected.targetStages;
-    allpassSmoothingSeconds = 0.070f;
-    dynamicFallbackActive.store(selected.fallbackActive, std::memory_order_release);
-    dynamicMapStale.store(selected.mapStale, std::memory_order_release);
-    activeMidiNote.store(selected.selectedMidi, std::memory_order_release);
-  }
-
-  MultibandPhaseCore::Params coreParams;
-
-  // Raw parameter pointer cached in the constructor — the previous
-  // apvts.getParameter() call here was a per-block string-keyed lookup on
-  // the audio thread.
-  coreParams.crossoverEnabled = crossoverEnable;
-  coreParams.crossoverHz = crossoverHz;
-  coreParams.userDelayMs = runtimeDelayMs;
-  coreParams.polarityInvert = runtimePolarityInvert;
-  coreParams.allpassEnabled = phaseFilterEnabled;
-  coreParams.allpassFreqHz = allpassFreq;
-  coreParams.allpassQ = allpassQ;
-  coreParams.allpassStages = allpassStages;
-  coreParams.allpassSmoothingSeconds = allpassSmoothingSeconds;
-
-  if (std::abs(coreParams.crossoverHz - lastPublishedCrossoverHz) > 0.01f) {
-    rawBassLowpass.setCutoffFrequency(coreParams.crossoverHz);
-    rawKickLowpass.setCutoffFrequency(coreParams.crossoverHz);
-    processedBassLowpass.setCutoffFrequency(coreParams.crossoverHz);
-    processedKickLowpass.setCutoffFrequency(coreParams.crossoverHz);
-    analysisBassCrossoverSim.setCutoffFrequency(coreParams.crossoverHz);
-    lastPublishedCrossoverHz = coreParams.crossoverHz;
-  }
-
-  // Feed analysis with analysisBuffer instead of mainBuffer
-  processObservationCapture(analysisBuffer, sidechainBuffer, hasSidechain,
-                            numSamples, observationStats);
-  updateActivityAndSignalState(hasSidechain, observationStats, numSamples);
-
-  const bool neutral = isBassProcessingNeutral();
-  // The New Dynamic runtime always applies the map's correction, so the
-  // processed meter reflects what is heard even when the Static parameters are
-  // neutral.
-  const bool processingNeeded = !neutral || useNewDynamic;
-
-  if (useNewDynamic)
-    renderNewDynamicRuntime(mainBuffer, sidechainBuffer, hasSidechain, numSamples,
-                            /*shadowOnly=*/false);
-  else
-    multibandCore.process(mainBuffer, sidechainBuffer, coreParams, numSamples);
-
-  lastBlockUsedNewDynamic = useNewDynamic;
-
-  if (hasSidechain) {
-    const int mainChannels = mainBuffer.getNumChannels();
-    const float mainNorm = mainChannels > 0 ? 1.0f / (float)mainChannels : 0.0f;
-    const float latencySamplesF = (float)getLatencySamples();
-    const bool captureSpectrum =
-        spectrumCaptureEnabled.load(std::memory_order_relaxed);
-    const float* mainPtrs[2] = {
-        mainChannels > 0 ? mainBuffer.getReadPointer(0) : nullptr,
-        mainChannels > 1 ? mainBuffer.getReadPointer(1) : nullptr};
-    const float* scMonoRead = sidechainMonoScratch.getReadPointer(0);
-
-    for (int i = 0; i < numSamples; ++i) {
-      float mainSum = 0.0f;
-      if (mainPtrs[0] != nullptr)
-        mainSum += mainPtrs[0][i];
-      if (mainPtrs[1] != nullptr)
-        mainSum += mainPtrs[1][i];
-      for (int ch = 2; ch < mainChannels; ++ch)
-        mainSum += mainBuffer.getSample(ch, i);
-      const float mainMono = mainSum * mainNorm;
-
-      const float sidechainMono = scMonoRead[i];
-
-      processedMeterSidechainDelay.pushSample(0, sidechainMono);
-      const float meteredSidechainMono =
-          processedMeterSidechainDelay.popSample(0, latencySamplesF);
-
-      const float processedBassLow =
-          processedBassLowpass.processSample(0, mainMono);
-      const float alignedKickLow =
-          processedKickLowpass.processSample(0, meteredSidechainMono);
-
-      if (++processedMeterDecimationCounter >= meterDecimationFactor) {
-        processedMeterDecimationCounter = 0;
-        processedMultiBandMeter.pushSample(processedBassLow, alignedKickLow);
-      }
-
-      // Drive hitCapture and transientPunchMeter from the filtered/processed
-      // sidechain so broadband noise does not cause false retriggers (808 tail
-      // test).
-      const float triggerKick =
-          0.80f * alignedKickLow + 0.20f * meteredSidechainMono;
-      const bool transientDetectedPunch =
-          transientDetector.processSample(triggerKick);
-      hitCapture.pushSample(mainMono, meteredSidechainMono,
-                            transientDetectedPunch);
-      transientPunchMeter.pushSample(alignedKickLow, processedBassLow,
-                                     transientDetectedPunch);
-
-      if (++scopeDecimationCounter >= scopeDecimationFactor) {
-        scopeDecimationCounter = 0;
-        scopeFifo.pushSample(mainMono, meteredSidechainMono);
-      }
-
-      if (captureSpectrum)
-      {
-        const float bassL = mainChannels > 0 ? mainBuffer.getReadPointer (0)[i] : 0.0f;
-        const float bassR = mainChannels > 1 ? mainBuffer.getReadPointer (1)[i] : bassL;
-        const float kickL = sidechainBuffer.getNumChannels() > 0 ? sidechainBuffer.getReadPointer (0)[i] : 0.0f;
-        const float kickR = sidechainBuffer.getNumChannels() > 1 ? sidechainBuffer.getReadPointer (1)[i] : kickL;
-
-        spectrumSidechainDelay.pushSample (0, kickL);
-        spectrumSidechainDelay.pushSample (1, kickR);
-        const float alignedKickL = spectrumSidechainDelay.popSample (0, latencySamplesF);
-        const float alignedKickR = spectrumSidechainDelay.popSample (1, latencySamplesF);
-
-        spectrumFifo.pushSample (bassL, bassR, alignedKickL, alignedKickR,
-                                 juce::jlimit (0, 2, mainChannels),
-                                 juce::jlimit (0, 2, sidechainBuffer.getNumChannels()));
-      }
-    }
-  }
-
-  else {
-    realtimeCorrelation.store(0.0f);
-  }
-
-  // Overall (low-end-weighted) match from whichever meter reflects what the
-  // user is hearing: the processed meter when the bass path is doing anything,
-  // otherwise the dry meter.
-  const auto &activeMeter =
-      processingNeeded ? processedMultiBandMeter : dryMultiBandMeter;
-
-  liveMatchValid.store(hasSidechain && activeMeter.hasSignal());
-
-  const float dryMatch =
-      hasSidechain ? dryMultiBandMeter.getWeightedMatchPercent() : 50.0f;
-  const float processedMatch =
-      hasSidechain ? processedMultiBandMeter.getWeightedMatchPercent() : 50.0f;
-  const float activeMatch =
-      hasSidechain ? activeMeter.getWeightedMatchPercent() : 50.0f;
-  const float activeLowEnd =
-      hasSidechain ? activeMeter.getLowEndMatchPercent() : 50.0f;
-  const float activeBroad =
-      hasSidechain ? activeMeter.getBroadbandMatchPercent() : 50.0f;
-  const float activeSubLossDb =
-      hasSidechain ? activeMeter.getLowEndSubLossDb() : 0.0f; // Sub loss is 0.0 for no loss
-  std::array<float, PhaseBands::numBands> activeBands{};
-  for (int band = 0; band < PhaseBands::numBands; ++band)
-    activeBands[(size_t)band] =
-        hasSidechain ? activeMeter.getBandMatchPercent(band) : 50.0f;
-
-  // Smooth the UI values with a slow ~500ms EMA to prevent the numbers from
-  // dancing too fast
-  const float dt = (float)buffer.getNumSamples() / (float)getSampleRate();
-  const float uiAlpha = 1.0f - std::exp(-dt / 0.5f);
-
-  // P3: seed each EMA from the first real reading, then blend. The old
-  // "snap whenever |current-50|<0.001" test also snapped whenever a value
-  // legitimately passed through 50%, freezing the display on the way past.
-  // A one-shot initialized flag seeds cleanly without that artefact.
-  const bool seed = !uiSmoothingInitialized.load(std::memory_order_relaxed);
-  auto smoothAtomic = [uiAlpha, seed](std::atomic<float> &target,
-                                      float newValue) {
-    if (seed)
-      target.store(newValue);
-    else {
-      const float current = target.load();
-      target.store(current + uiAlpha * (newValue - current));
-    }
-  };
-
-  smoothAtomic(dryInputMatchPercent, dryMatch);
-  smoothAtomic(processedMatchPercent, processedMatch);
-
-  // P5/P8 live read-outs: overall multi-band, sub/low only, broad 20-500.
-  smoothAtomic(liveMultiBandMatchPercent, activeMatch);
-  smoothAtomic(liveLowEndMatchPercent, activeLowEnd);
-  smoothAtomic(liveBroadbandMatchPercent, activeBroad);
-  smoothAtomic(liveLowEndSubLossDb, activeSubLossDb);
-  smoothAtomic(realtimeLowBandMatchPercent,
-               activeLowEnd); // legacy alias (sub/low)
-  smoothAtomic(
-      correlationPercent,
-      activeMatch); // legacy headline alias: low-end-weighted, not broadband
-  for (int band = 0; band < PhaseBands::numBands; ++band)
-    smoothAtomic(liveBandMatchPercent[(size_t)band], activeBands[(size_t)band]);
-
-  uiSmoothingInitialized.store(true, std::memory_order_relaxed);
-
-  realtimeCorrelation.store(
-      juce::jlimit(-1.0f, 1.0f, activeMatch / 100.0f));
-
-  // Phase 9: once per process() call, never once per sample.
-  drainDynamicMeasurementCaptures();
-  drainDynamicMeasurementScores();
-  drainRecentUnknownEvents();
-  publishDynamicRuntimeSnapshot(hasSidechain, /*bypassActive=*/false);
-}
-
 juce::AudioProcessorEditor *KickLockAudioProcessor::createEditor() {
   return new KickLockAudioProcessorEditor(*this);
 }
@@ -2189,34 +1628,34 @@ bool KickLockAudioProcessor::isMidiEffect() const { return false; }
 
 double KickLockAudioProcessor::getTailLengthSeconds() const { return 0.0; }
 
-int KickLockAudioProcessor::getNumPrograms() { return 4; }
+int KickLockAudioProcessor::getNumPrograms() { return static_cast<int>(kicklock::v2::factoryPresets.size()); }
 
 int KickLockAudioProcessor::getCurrentProgram() { return currentProgramIndex; }
 
-void KickLockAudioProcessor::setCurrentProgram(int index) {
-  currentProgramIndex = juce::jlimit(0, getNumPrograms() - 1, index);
-  const auto preset = makeFactoryPresetSnapshot(currentProgramIndex);
-  restoreParameterSnapshot(preset);
+void KickLockAudioProcessor::setCurrentProgram(int index) { applyFactoryPreset(index); }
 
+void KickLockAudioProcessor::applyFactoryPreset(int index)
+{
+  if (!juce::isPositiveAndBelow(index, getNumPrograms()))
+    return;
+  currentProgramIndex = index;
+  ParameterSnapshot snapshot;
+  snapshot.v2Values = kicklock::v2::factoryPresets[static_cast<std::size_t>(index)].values;
+  apvts.copyState();
+  parameterUndo.beginNewTransaction("Factory preset");
+  restoreParameterSnapshot(snapshot);
+  apvts.copyState();
+  parameterUndo.beginNewTransaction();
   initialiseCompareSlotsIfNeeded();
-  compareSlots[(size_t)activeCompareSlot.load(std::memory_order_acquire)] =
-      preset;
+  compareSlots[static_cast<std::size_t>(getActiveCompareSlot())] = snapshot;
   writeCompareSlotsToState();
 }
 
-const juce::String KickLockAudioProcessor::getProgramName(int index) {
-  switch (index) {
-  case 0:
-    return "Tight EDM";
-  case 1:
-    return "Deep House Sub";
-  case 2:
-    return "Trap 808";
-  case 3:
-    return "Neutral";
-  default:
-    return {};
-  }
+const juce::String KickLockAudioProcessor::getProgramName(int index)
+{
+  return juce::isPositiveAndBelow(index, getNumPrograms())
+      ? juce::String(kicklock::v2::factoryPresets[static_cast<std::size_t>(index)].name)
+      : juce::String{};
 }
 
 void KickLockAudioProcessor::changeProgramName(
@@ -2265,6 +1704,8 @@ KickLockAudioProcessor::captureCurrentParameterSnapshot() const {
                                      ? juce::jlimit (0, 1, (int) std::lround (correctionModeParam->load()))
                                      : 0;
   snapshot.dynamicStrength = dynamicStrengthParam ? dynamicStrengthParam->load() : 1.0f;
+  for (std::size_t i = 0; i < snapshot.v2Values.size(); ++i)
+    snapshot.v2Values[i] = readParameterValue(kicklock::v2::parameterIds[i], kicklock::v2::parameterDefaults[i]);
   return snapshot;
 }
 
@@ -2287,6 +1728,8 @@ void KickLockAudioProcessor::restoreParameterSnapshot(
   setParameterValueWithGesture("pitch_track", snapshot.pitchTrack ? 1.0f : 0.0f);
   setParameterValueWithGesture("correction_mode", (float) snapshot.correctionModeIndex);
   setParameterValueWithGesture("dynamic_strength", snapshot.dynamicStrength);
+  for (std::size_t i = 0; i < snapshot.v2Values.size(); ++i)
+    setParameterValueWithGesture(kicklock::v2::parameterIds[i], snapshot.v2Values[i]);
 }
 
 RuntimeBaseSettings KickLockAudioProcessor::readCurrentRuntimeBaseSettings(
@@ -2384,6 +1827,9 @@ void KickLockAudioProcessor::loadCompareSlotsFromState() {
                                              snapshot.correctionModeIndex));
     snapshot.dynamicStrength = (float) apvts.state.getProperty(
         juce::Identifier(prefix + "DynamicStrength"), snapshot.dynamicStrength);
+    for (std::size_t i = 0; i < snapshot.v2Values.size(); ++i)
+      snapshot.v2Values[i] = (float)apvts.state.getProperty(
+          juce::Identifier(prefix + "_" + kicklock::v2::parameterIds[i]), snapshot.v2Values[i]);
     return snapshot;
   };
 
@@ -2432,6 +1878,9 @@ void KickLockAudioProcessor::writeCompareSlotsToState() {
                             snapshot.correctionModeIndex, nullptr);
     apvts.state.setProperty(juce::Identifier(prefix + "DynamicStrength"),
                             snapshot.dynamicStrength, nullptr);
+    for (std::size_t i = 0; i < snapshot.v2Values.size(); ++i)
+      apvts.state.setProperty(juce::Identifier(prefix + "_" + kicklock::v2::parameterIds[i]),
+                              snapshot.v2Values[i], nullptr);
   }
 }
 
@@ -2444,8 +1893,12 @@ void KickLockAudioProcessor::selectCompareSlot(int slotIndex) {
     return;
 
   compareSlots[(size_t)current] = captureCurrentParameterSnapshot();
+  apvts.copyState();
+  parameterUndo.beginNewTransaction("Compare slot");
   activeCompareSlot.store(target, std::memory_order_release);
   restoreParameterSnapshot(compareSlots[(size_t)target]);
+  apvts.copyState();
+  parameterUndo.beginNewTransaction();
   writeCompareSlotsToState();
 }
 
@@ -2466,6 +1919,12 @@ void KickLockAudioProcessor::getStateInformation(juce::MemoryBlock &destData) {
   writeCompareSlotsToState();
 
   auto state = apvts.copyState();
+  state.setProperty("stateVersion", 2, nullptr);
+  state.setProperty("uiTheme", getLightTheme() ? "light" : "dark", nullptr);
+  state.setProperty("uiScale", getUiScale(), nullptr);
+  state.setProperty("negativeVZoom", getNegativeVZoom(), nullptr);
+  state.setProperty("showGhost", getShowGhost(), nullptr);
+  state.setProperty("showSum", getShowSum(), nullptr);
   for (int i = state.getNumChildren() - 1; i >= 0; --i)
   {
     const auto child = state.getChild(i);
@@ -2587,6 +2046,25 @@ void KickLockAudioProcessor::setStateInformation(const void *data,
     if (!hasDynamicStrength)
       setParameterStateValue("dynamic_strength", 1.0f);
 
+    const bool version2 = (int)restoredState.getProperty("stateVersion", 0) == 2;
+    auto defaults = kicklock::v2::parameterDefaults;
+    if (!version2)
+    {
+      defaults[kicklock::v2::Align] = 2;
+      for (int slot = 0; slot < 2; ++slot)
+        for (std::size_t i = 0; i < defaults.size(); ++i)
+          restoredState.setProperty("compareSlot" + juce::String(slot) + "_" + kicklock::v2::parameterIds[i],
+                                    defaults[i], nullptr);
+    }
+    for (std::size_t i = 0; i < defaults.size(); ++i)
+      if (!version2 || !hasParameterState(kicklock::v2::parameterIds[i]))
+        setParameterStateValue(kicklock::v2::parameterIds[i], defaults[i]);
+
+    setLightTheme(restoredState.getProperty("uiTheme").toString() == "light");
+    setUiScale((float)restoredState.getProperty("uiScale", 1.0f));
+    setNegativeVZoom((bool)restoredState.getProperty("negativeVZoom", false));
+    setShowGhost((bool)restoredState.getProperty("showGhost", true));
+    setShowSum((bool)restoredState.getProperty("showSum", false));
     apvts.replaceState(restoredState);
 
     // APVTS can skip a discrete parameter setter when its denormalised value
@@ -2594,7 +2072,9 @@ void KickLockAudioProcessor::setStateInformation(const void *data,
     // the VST3 parameter cache before applying the stored value.
     for (const auto* id : { "crossover_enable", "polarity_invert",
                             "allpass_enable", "pitch_track", "correction_mode", "polarityInvert",
-                            "phaseFilterEnabled" }) {
+                            "phaseFilterEnabled", "v2_align_mode", "v2_latency_mode", "v2_rotation_mode",
+                            "v2_optimize_at_sync", "v2_retrigger_sync", "v2_duck_mode",
+                            "v2_sub_mono_enable", "v2_peak_guard", "v2_listen_mode", "v2_bypass" }) {
       if (hasParameterState(id)) {
         if (auto* parameter = apvts.getParameter(id)) {
           const float value = (float)getParameterStateValue(id);
@@ -2605,6 +2085,8 @@ void KickLockAudioProcessor::setStateInformation(const void *data,
       }
     }
 
+    apvts.copyState();
+    parameterUndo.clearUndoHistory();
     markRestoredParameterSources(
         hasDelayMs || hasLegacyDelayMs, hasLegacyDelayMs,
         hasPolarityInvert || hasLegacyPolarityInvert, hasLegacyPolarityInvert,
