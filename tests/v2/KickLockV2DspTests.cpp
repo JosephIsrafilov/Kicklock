@@ -1509,7 +1509,7 @@ void testTripleBuffer()
     using namespace kicklock::v2;
     TripleBuffer<ScopeFrame> triple;
     constexpr std::uint64_t count = 12000;
-    std::jthread writer([&]
+    std::thread writer([&]
     {
         ScopeFrame frame {};
         for (std::uint64_t seq = 1; seq <= count; ++seq)
@@ -1541,6 +1541,7 @@ void testTripleBuffer()
         last = frame.frameSeq;
         ++readCount;
     }
+    writer.join();
     check(torn == 0 && readCount > 0, "triple buffer delivers complete monotone snapshots");
     std::cout << "M3 TripleBuffer written=" << count << " read=" << readCount << " torn=" << torn << '\n';
 }
