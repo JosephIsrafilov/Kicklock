@@ -50,9 +50,27 @@ public:
         checkTransport (studio, loop, studio.planLoop (loop, 11), "10 loop wraps");
         checkTransport (studio, strong, studio.planWithSeek (strong, 0.55), "seek");
         checkTransport (studio, strong, studio.planWithStopStart (strong, 0.4, 32), "stop/start");
+
+        beginTest ("Fused parameter snapping preserves exact neutral audio");
+        const auto neutral = studio.resolveFixture ("global_only_candidate");
+        KickLockAudioProcessor neutralProcessor;
+        studio.prepareProcessor (neutralProcessor);
+        // Reproduce the rounding residue of start + interval * step on FMA hosts.
+        neutralProcessor.apvts.getRawParameterValue ("delay_ms")->store (std::fma (0.01f, 2000.0f, -20.0f));
+        neutralProcessor.apvts.getRawParameterValue ("v2_manual_phase_deg")->store (std::fma (0.1f, 1800.0f, -180.0f));
+        const auto neutralRender = studio.render (neutralProcessor, neutral, studio.planLinear (neutral));
+        expectExactDry (neutralRender, neutral);
     }
 
 private:
+    void expectExactDry (const RenderResult& r, const ResolvedFixture& fx)
+    {
+        const auto latency = static_cast<size_t> (r.latency);
+        expect (r.output.size() > latency && r.output.size() - latency <= fx.bass.size()
+            && std::equal (r.output.begin() + r.latency, r.output.end(), fx.bass.begin()),
+            "neutral controls preserve the PDC-aligned dry signal exactly");
+    }
+
     void checkFixture (const ResolvedFixture& fx, int rotation)
     {
         const char* rotations[] { "FULL", "SUB-TAPER", "LIGHT" };
@@ -75,11 +93,7 @@ private:
         if (fx.name == "global_only_candidate")
         {
             expectEquals (AudioSuite::lastHit (r.frames.back()), 0, "no reliable phase decision on this fixture");
-            float maxError = 0;
-            for (int i = 0; i < n; ++i)
-                maxError = std::max (maxError, std::abs (r.output[(size_t) (i + r.latency)] - fx.bass[(size_t) i]));
-            expectLessThan (maxError, 1.0e-7f,
-                            "without a valid decision, bass remains transparent within float precision");
+            expectExactDry (r, fx);
         }
         else if (fx.name != "weak_or_missing_kick")
             expectGreaterThan (AudioSuite::lastHit (r.frames.back()), 0, "v2 reaches a hit decision");

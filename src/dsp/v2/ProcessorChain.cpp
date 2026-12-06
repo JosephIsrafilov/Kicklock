@@ -3,6 +3,16 @@
 
 namespace kicklock::v2
 {
+namespace
+{
+float neutralAtZero(float value) noexcept
+{
+    // Fused parameter snapping can leave a small residue at the zero step.
+    // This is well below either control's smallest non-zero step.
+    return std::abs(value) < 1.0e-5f ? 0.0f : value;
+}
+}
+
 using detail::choiceIndex;
 ProcessorChain::ProcessorChain(juce::AudioProcessor& owner) : juce::Thread("KickLock Sub-Taper"), processor(owner) {}
 ProcessorChain::~ProcessorChain()
@@ -164,7 +174,7 @@ void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual) noex
         controls[p] = smoothed[p].getTargetValue();
 
     bypass.setBypassed(forcedBypass || controls[Bypass] > 0.5f);
-    manualDelay.setTargetValue(rate * manual.delayMs / 1000);
+    manualDelay.setTargetValue(rate * neutralAtZero(manual.delayMs) / 1000);
     polarityFade.setBypassed(manual.polarity);
     allpassFade.setBypassed(manual.allpass);
     const double w = 2 * detail::pi * std::min(double(manual.frequency), rate * 0.45) / rate;
@@ -193,7 +203,7 @@ void ProcessorChain::updateControls() noexcept
     settings.optimizeUnit = static_cast<MusicalTime::Unit>(choiceIndex(controls[OptimizeSync], 9));
     settings.retriggerMs = controls[Retrigger];
     settings.retriggerUnit = static_cast<MusicalTime::Unit>(choiceIndex(controls[RetriggerSync], 9));
-    settings.manualPhaseOffsetDeg = controls[Phase];
+    settings.manualPhaseOffsetDeg = neutralAtZero(controls[Phase]);
     settings.bpm = tempo;
     settings.taperReferenceScale = controls[Taper] / 120;
     engine.setSettings(settings);
