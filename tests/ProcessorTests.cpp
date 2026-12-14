@@ -483,16 +483,16 @@ public:
             expectWithinAbsoluteError (rawParam (processor, "polarity_invert"), 1.0f, 1.0e-7f);
         }
 
-        beginTest ("Six v2 factory presets select the expected controls");
+        beginTest ("Eight v2 factory presets select the expected controls");
         {
             KickLockAudioProcessor processor;
-            const char* names[] { "EDM Tight", "Psytrance Rolling", "Trap 808 Glide", "Techno Rumble", "Live Zero-Latency", "Neutral" };
-            const float align[] { 0, 0, 0, 1, 0, 2 };
-            const float latency[] { 0, 1, 0, 0, 2, 2 };
-            const float rotation[] { 0, 0, 1, 1, 0, 2 };
-            const float duck[] { 2, 2, 1, 2, 0, 0 };
-            expectEquals (processor.getNumPrograms(), 6);
-            for (int i = 0; i < 6; ++i)
+            const char* names[] { "EDM Tight", "Psytrance Rolling", "Trap 808 Glide", "Techno Rumble", "Live Zero-Latency", "Neutral", "Per-Hit 70 ms", "Smart Auto" };
+            const float align[] { 0, 0, 0, 1, 0, 2, 0, 0 };
+            const float latency[] { 0, 1, 0, 0, 2, 2, 0, 0 };
+            const float rotation[] { 0, 0, 1, 1, 0, 2, 0, 0 };
+            const float duck[] { 2, 2, 1, 2, 0, 0, 0, 0 };
+            expectEquals (processor.getNumPrograms(), 8);
+            for (int i = 0; i < 8; ++i)
             {
                 expectEquals (processor.getProgramName (i), juce::String (names[i]));
                 processor.setCurrentProgram (i);

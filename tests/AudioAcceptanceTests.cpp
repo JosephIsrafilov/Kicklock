@@ -25,10 +25,11 @@ public:
                 checkFixture (fx, 2);
         }
 
-        beginTest ("Weak/absent sidechain holds an angle acquired from real hits");
+        beginTest ("Original Per-Hit holds an acquired angle on weak/absent sidechain");
         auto strong = studio.resolveFixture ("same_note_phase_families");
         const auto weak = studio.resolveFixture ("weak_or_missing_kick");
         KickLockAudioProcessor p;
+        AudioTestHarness::setParameter (p, "v2_smart_auto", 0);
         studio.prepareProcessor (p);
         const auto acquired = studio.render (p, strong, studio.planLinear (strong));
         const auto held = studio.render (p, weak, studio.planLinear (weak));
@@ -44,6 +45,27 @@ public:
                     && frame.thetaDeg == previous.thetaDeg;
             }), "no new decisions; previous angle stays exact");
             expect (! held.frames.back().sidechainPresent, "sidechain presence expires");
+        }
+
+        beginTest ("Smart Auto releases correction and stays neutral on weak/absent sidechain");
+        KickLockAudioProcessor smart;
+        studio.prepareProcessor (smart);
+        const auto corrected = studio.render (smart, strong, studio.planLinear (strong));
+        const auto released = studio.render (smart, weak, studio.planLinear (weak));
+        expect (std::any_of (corrected.frames.begin(), corrected.frames.end(), [] (const auto& frame)
+        {
+            return std::abs (frame.thetaDeg) > 0.1f;
+        }), "Smart Auto must correct a real hit before returning to neutral");
+        expect (! corrected.frames.empty() && ! released.frames.empty());
+        if (! corrected.frames.empty() && ! released.frames.empty())
+        {
+            const auto last = AudioSuite::lastHit (corrected.frames.back());
+            expectGreaterThan (last, 0);
+            expect (std::all_of (released.frames.begin(), released.frames.end(), [last] (const auto& frame)
+            {
+                return AudioSuite::lastHit (frame) == last && frame.thetaDeg == 0.0f;
+            }), "weak input must not reapply the previous correction");
+            expect (! released.frames.back().sidechainPresent, "sidechain presence expires");
         }
 
         const auto loop = studio.resolveFixture ("loop_wrap_first_kick");

@@ -23,6 +23,8 @@ public:
     {
         AlignMode align = AlignMode::PerHit;
         RotationMode rotation = RotationMode::Full;
+        bool energy16 = false;
+        bool smartAuto = false;
         double manualPhaseOffsetDeg = 0;
         double thresholdDb = -30;
         double retriggerMs = 100;
@@ -76,6 +78,8 @@ private:
         int hannOffset = 0;
         int hannWidth = 0;
         AnalyticPhaseEstimator::Accumulator sums;
+        bool energy16 = false;
+        std::array<AnalyticPhaseEstimator::Energy16, 2> energy {};
     };
     using LowPass = AnalyticPhaseEstimator::LowPass;
     using Sums = AnalyticPhaseEstimator::Accumulator;
@@ -91,6 +95,16 @@ private:
     void processFrame(const float* const* bass, double left, double right,
                       float* const* output, float* alignedKick, int frame) noexcept;
     double manualRadians() const noexcept;
+    bool usesEnergy16() const noexcept
+    {
+        return settings.energy16 && mode == LatencyMode::Studio
+            && settings.align == AlignMode::PerHit && settings.rotation == RotationMode::Full;
+    }
+    bool usesSmartAuto() const noexcept
+    {
+        return settings.smartAuto && !settings.energy16 && mode == LatencyMode::Studio
+            && settings.align == AlignMode::PerHit && settings.rotation == RotationMode::Full;
+    }
     bool usesIir() const noexcept { return mode == LatencyMode::Live; }
 
     Settings settings;
@@ -103,11 +117,14 @@ private:
     SubTaperAllPassFIR studioTaper;
     LiveSubTaperAllPass liveTaper;
     DualBranchCrossfader crossfader;
-    ClicklessBypass taperMix;
+    ClicklessBypass taperMix, energyMix;
+    struct Pair { float i, q; };
+    std::array<std::vector<Pair>, 2> energyDelay;
     LowPass kickLow, bassLow, iLow, qLow;
     Sums followSums, autoSums;
     std::array<Event, 8> pending {};
-    int eventCount = 0;
+    int eventCount = 0, smartWindow = 0;
+    std::int64_t returnToDry = -1;
     std::array<std::vector<float>, 2> bassDelay;
     std::vector<double> kickDelay, kickLowDelay, bassHistory, kickHistory, orderedBass, orderedKick;
     std::int64_t clock = 0, lastFollow = 0;

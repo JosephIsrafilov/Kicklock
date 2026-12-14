@@ -38,24 +38,24 @@ double ellipticCoefficient(double angle, double modulus, double nome) noexcept
 }
 }
 
-void EllipticHilbertIIR::prepare(double rate, int count) noexcept
+void EllipticHilbertIIR::prepare(double rate, int count, bool highOrder) noexcept
 {
     channels = std::clamp(count, 1, 2);
     reset();
     if (! std::isfinite(rate) || rate <= 80)
         rate = 48000;
-    sections = rate <= 96000 ? 6 : 8;
-    if (rate == 44100)
+    sections = highOrder || rate > 96000 ? 8 : 6;
+    if (!highOrder && rate == 44100)
     {
         delayed = {0.272992641479, 0.673854962629, 0.883921953542, 0.962232723320, 0.988594047090, 0.998326154770};
         direct = {0.079536029802, 0.491666320037, 0.802075602754, 0.933321691274, 0.978922022647, 0.994410910614};
     }
-    else if (rate == 48000)
+    else if (!highOrder && rate == 48000)
     {
         delayed = {0.278148511568, 0.681052278146, 0.888277789698, 0.964179085222, 0.989317059235, 0.998443570886};
         direct = {0.081303847638, 0.498889599178, 0.808001781508, 0.936304407828, 0.980141171350, 0.994789297981};
     }
-    else if (rate == 96000)
+    else if (!highOrder && rate == 96000)
     {
         delayed = {0.320637658008, 0.735375629026, 0.918558110618, 0.976817639622, 0.993766749606, 0.999145505698};
         direct = {0.096350244413, 0.555922161155, 0.850851868405, 0.956310876495, 0.987831511235, 0.997075114730};

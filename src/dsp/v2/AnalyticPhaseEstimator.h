@@ -34,13 +34,21 @@ public:
         bool inverted = false;
     };
 
+    struct Energy16
+    {
+        void add(double kick, double i, double q, double weight) noexcept;
+        static Result best(const std::array<Energy16, 2>& sums, int channels) noexcept;
+        Accumulator terms;
+        double qq = 0, iq = 0;
+    };
+
     void prepare(double rate);
     int getTransformSize() const noexcept { return static_cast<int>(work.size()); }
     // Chronological, already filtered samples. The Hann window selects
     // [first, first + count) within these samples.
     Result lookahead(std::span<const double> kick, std::span<const double> bass,
                      int first, int count, int hannOffset, int hannWidth,
-                     bool wasInverted, Accumulator& sums) noexcept;
+                     bool wasInverted, Accumulator& sums, int bodySamples = 0) noexcept;
     static Result evaluate(const Accumulator& sums, bool wasInverted) noexcept;
 
 private:

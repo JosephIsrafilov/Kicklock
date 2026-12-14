@@ -7,7 +7,7 @@ namespace kicklock::v2
 class EllipticHilbertIIR
 {
 public:
-    void prepare(double sampleRate, int channels) noexcept;
+    void prepare(double sampleRate, int channels, bool highOrder = false) noexcept;
     void reset() noexcept;
     void process(const double* const* input, double* const* inPhase,
                  double* const* quadrature, int frames) noexcept;

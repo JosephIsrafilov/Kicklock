@@ -165,6 +165,10 @@ public:
             moreDials[i] = std::make_unique<Dial>(p.apvts, advancedIds[i], advancedNames[i], advancedUnits[i], false);
             advanced.addAndMakeVisible(*moreDials[i]);
         }
+        attachButton(*this, smart, "v2_smart_auto");
+        smart.setTooltip("Smart Auto: compare each kick with the dry bass and skip unnecessary turns");
+        attachButton(*this, energy16, "v2_energy16");
+        energy16.setTooltip("Studio / Per-Hit / Full: choose the strongest kick + bass sum from 16 phase angles");
         attachButton(advanced, polarity, "polarity_invert");
         attachButton(advanced, phaseFilter, "allpass_enable");
         attachButton(advanced, crossover, "crossover_enable");
@@ -211,6 +215,10 @@ public:
     }
     void updateUtilities()
     {
+        const auto value = [this](const char* id) { return processor.apvts.getRawParameterValue(id)->load(); };
+        const bool perHit = value("v2_align_mode") == 0 && value("v2_latency_mode") == 0 && value("v2_rotation_mode") == 0;
+        smart.setEnabled(perHit && value("v2_energy16") == 0);
+        energy16.setEnabled(perHit);
         const auto current = processor.getActiveCompareSlot();
         if (a.getToggleState() != (current == 0))
             a.setToggleState(current == 0, juce::dontSendNotification);
@@ -252,7 +260,6 @@ public:
         panel(g, {12, 459, 896, 109}, p, 7);
         g.setColour(p.border);
         for (int x : {150, 291, 432, 573, 714}) g.drawVerticalLine(x, 473, 554);
-        text(g, "EXPERT CONTROLS", {735, 476, 156, 16}, p.muted, 10.5f, juce::Justification::centredLeft, true);
         text(g, "Manual timing and filters", {735, 525, 167, 18}, p.muted, 10.5f);
         if (expanded)
         {
@@ -283,6 +290,8 @@ public:
         for (auto [component, column] : std::initializer_list<std::pair<juce::Component*, int>>{
                 {&optimizeSync, 1}, {&retriggerSync, 2}, {&duckMode, 3}, {&subMono, 4}})
             component->setBounds(43 + column * 141, 544, 76, 19);
+        smart.setBounds(724, 465, 92, 24);
+        energy16.setBounds(820, 465, 79, 24);
         advancedToggle.setBounds(734, 496, 154, 26);
         advanced.setBounds(12, 576, 896, 122);
         for (size_t i = 0; i < moreDials.size(); ++i)
@@ -327,7 +336,7 @@ private:
     juce::Component advanced;
     juce::ComboBox preset, scale, optimizeSync, retriggerSync, duckMode, stages, listen;
     juce::TextButton a {"A"}, b {"B"}, copy {"Copy"}, undo {"Undo"}, redo {"Redo"}, bypass {"Bypass"}, theme {"Dark"},
-        advancedToggle {"Manual / Advanced  v"}, subMono {"Sub Mono"}, polarity {"Polarity"}, phaseFilter {"Phase Filter"},
+        smart {"Smart Auto"}, energy16 {"Energy 16"}, advancedToggle {"Manual / Advanced  v"}, subMono {"Sub Mono"}, polarity {"Polarity"}, phaseFilter {"Phase Filter"},
         crossover {"Crossover"}, peakGuard {"Peak Guard"}, advancedAuto {"Auto Align Once"};
     std::array<std::unique_ptr<Dial>, 5> mainDials;
     std::array<std::unique_ptr<Dial>, 8> moreDials;

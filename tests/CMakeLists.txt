@@ -1,9 +1,19 @@
 # The legacy processor-side Manual State workflow is retired. Its map codec,
 # persistence, and pure transaction tests remain in the two internal suites.
-add_executable(KickLockDspTests
-    DspCoreTests.cpp
+# KickLock already contains the JUCE implementations. Linking JUCE module
+# targets again adds their sources to every executable. Only the VST3 host
+# below needs a different JUCE build (JUCE_PLUGINHOST_VST3).
+add_library(KickLockTestSupport INTERFACE)
+target_link_libraries(KickLockTestSupport INTERFACE KickLock)
+target_include_directories(KickLockTestSupport INTERFACE
+    "$<TARGET_PROPERTY:KickLock,INCLUDE_DIRECTORIES>")
+if(MSVC)
+    target_compile_options(KickLockTestSupport INTERFACE /bigobj)
+endif()
+
+# Keep every registration object in both suites, including static initializers.
+add_library(KickLockCommonTests OBJECT
     DspTestMain.cpp
-    DynamicModeTests.cpp
     DynamicStateMapTests.cpp
     DynamicFingerprintTests.cpp
     DynamicPackageMorpherTests.cpp
@@ -14,6 +24,33 @@ add_executable(KickLockDspTests
     DynamicStateMeasurementTests.cpp
     DynamicNeutralSafeTests.cpp
     LegacyDynamicCompatibilityTests.cpp
+    ProcessorTests.cpp
+    UiHelperTests.cpp
+    DynamicWorkspaceTests.cpp
+    DynamicReleaseFixture.cpp
+    DynamicReleaseGateTests.cpp
+    DynamicInputStatusTests.cpp
+    CompatibilityRegressionTests.cpp
+    DynamicStateEditTransactionTests.cpp
+    DynamicStateEditAuditionTests.cpp
+    DynamicRecentUnknownEventsTests.cpp
+    DynamicManualTrimConversionTests.cpp
+    DynamicStateEditThrottleTests.cpp
+    DynamicStateInspectorHelpersTests.cpp
+    DynamicFocusAndRecentUnknownsTests.cpp
+    DynamicStateEditPersistenceTests.cpp
+    TestAllocationCounter.cpp
+)
+target_link_libraries(KickLockCommonTests PRIVATE KickLockTestSupport)
+target_include_directories(KickLockCommonTests PRIVATE ../src ../src/dsp ../src/util)
+if(MSVC)
+    target_compile_options(KickLockCommonTests PRIVATE /utf-8 "$<$<CONFIG:Debug>:/O2>")
+endif()
+
+add_executable(KickLockDspTests
+    $<TARGET_OBJECTS:KickLockCommonTests>
+    DspCoreTests.cpp
+    DynamicModeTests.cpp
     DynamicRuntimeTests.cpp
     LearnCoreTests.cpp
     ConflictLocalizationTests.cpp
@@ -25,27 +62,11 @@ add_executable(KickLockDspTests
     OfflineReliabilityTests.cpp
     PitchOctaveRegressionTests.cpp
     P10Tests.cpp
-    ProcessorTests.cpp
     RealAudioPluginIntegrationTests.cpp
     RuntimeTrustTests.cpp
     SyntheticMaterialValidationTests.cpp
     TransportQueueTests.cpp
-    UiHelperTests.cpp
-    DynamicWorkspaceTests.cpp
-    DynamicReleaseFixture.cpp
-    DynamicReleaseGateTests.cpp
-    DynamicInputStatusTests.cpp
-    CompatibilityRegressionTests.cpp
     DynamicPerformanceGateTests.cpp
-    DynamicStateEditTransactionTests.cpp
-    DynamicStateEditAuditionTests.cpp
-    DynamicRecentUnknownEventsTests.cpp
-    DynamicManualTrimConversionTests.cpp
-    DynamicStateEditThrottleTests.cpp
-    DynamicStateInspectorHelpersTests.cpp
-    DynamicFocusAndRecentUnknownsTests.cpp
-    DynamicStateEditPersistenceTests.cpp
-    TestAllocationCounter.cpp
 )
 
 target_include_directories(KickLockDspTests
@@ -66,13 +87,7 @@ set_target_properties(KickLockDspTests PROPERTIES
     CXX_STANDARD_REQUIRED ON
 )
 
-target_link_libraries(KickLockDspTests
-    PRIVATE
-        KickLock
-        juce::juce_core
-        juce::juce_dsp
-        juce::juce_audio_utils
-)
+target_link_libraries(KickLockDspTests PRIVATE KickLockTestSupport)
 
 if(MSVC)
     # LearnOrchestration intentionally keeps many lifecycle fixtures in one
@@ -86,57 +101,12 @@ endif()
 
 add_test(NAME KickLockDspTests COMMAND KickLockDspTests)
 
-add_executable(KickLockFastTests
-    DspTestMain.cpp
-    DynamicStateMapTests.cpp
-    DynamicFingerprintTests.cpp
-    DynamicPackageMorpherTests.cpp
-    DynamicHotBranchEngineTests.cpp
-    DynamicSelectorSchedulerTests.cpp
-    DynamicProductionRuntimeTests.cpp
-    DynamicLearnFormationTests.cpp
-    DynamicStateMeasurementTests.cpp
-    DynamicNeutralSafeTests.cpp
-    LegacyDynamicCompatibilityTests.cpp
-    ProcessorTests.cpp
-    UiHelperTests.cpp
-    DynamicWorkspaceTests.cpp
-    DynamicReleaseFixture.cpp
-    DynamicReleaseGateTests.cpp
-    DynamicInputStatusTests.cpp
-    CompatibilityRegressionTests.cpp
-    DynamicStateEditTransactionTests.cpp
-    DynamicStateEditAuditionTests.cpp
-    DynamicRecentUnknownEventsTests.cpp
-    DynamicManualTrimConversionTests.cpp
-    DynamicStateEditThrottleTests.cpp
-    DynamicStateInspectorHelpersTests.cpp
-    DynamicFocusAndRecentUnknownsTests.cpp
-    DynamicStateEditPersistenceTests.cpp
-    TestAllocationCounter.cpp
-)
+add_executable(KickLockFastTests $<TARGET_OBJECTS:KickLockCommonTests>)
 
-target_include_directories(KickLockFastTests
-    PRIVATE
-        ../src
-        ../src/dsp
-        ../src/util
-        ${CMAKE_BINARY_DIR}/KickLock_artefacts/JuceLibraryCode
-)
-
-target_compile_features(KickLockFastTests PRIVATE cxx_std_20)
-set_target_properties(KickLockFastTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
-target_link_libraries(KickLockFastTests
-    PRIVATE
-        KickLock
-        juce::juce_core
-        juce::juce_dsp
-        juce::juce_audio_utils
-)
+target_link_libraries(KickLockFastTests PRIVATE KickLockTestSupport)
 
 if(MSVC)
     target_link_options(KickLockFastTests PRIVATE "/STACK:8388608")
-    target_compile_options(KickLockFastTests PRIVATE "$<$<CONFIG:Debug>:/O2>")
 endif()
 add_test(NAME KickLockFastTests COMMAND KickLockFastTests)
 
@@ -168,14 +138,7 @@ function(kicklock_add_audio_test target)
     )
     target_compile_features(${target} PRIVATE cxx_std_20)
     set_target_properties(${target} PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
-    target_link_libraries(${target}
-        PRIVATE
-            KickLock
-            juce::juce_core
-            juce::juce_dsp
-            juce::juce_audio_utils
-            juce::juce_audio_formats
-    )
+    target_link_libraries(${target} PRIVATE KickLockTestSupport)
     if(MSVC)
         target_link_options(${target} PRIVATE "/STACK:8388608")
         target_compile_options(${target} PRIVATE "$<$<CONFIG:Debug>:/O2>")
@@ -223,13 +186,7 @@ target_include_directories(KickLockGuiAcceptanceTests
 )
 target_compile_features(KickLockGuiAcceptanceTests PRIVATE cxx_std_20)
 set_target_properties(KickLockGuiAcceptanceTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
-target_link_libraries(KickLockGuiAcceptanceTests
-    PRIVATE
-        KickLock
-        juce::juce_core
-        juce::juce_dsp
-        juce::juce_audio_utils
-)
+target_link_libraries(KickLockGuiAcceptanceTests PRIVATE KickLockTestSupport)
 if(MSVC)
     target_link_options(KickLockGuiAcceptanceTests PRIVATE "/STACK:8388608")
     target_compile_options(KickLockGuiAcceptanceTests PRIVATE "$<$<CONFIG:Debug>:/O2>")
@@ -257,13 +214,7 @@ target_include_directories(KickLockMalformedStateTests
 )
 target_compile_features(KickLockMalformedStateTests PRIVATE cxx_std_20)
 set_target_properties(KickLockMalformedStateTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
-target_link_libraries(KickLockMalformedStateTests
-    PRIVATE
-        KickLock
-        juce::juce_core
-        juce::juce_dsp
-        juce::juce_audio_utils
-)
+target_link_libraries(KickLockMalformedStateTests PRIVATE KickLockTestSupport)
 if(MSVC)
     target_link_options(KickLockMalformedStateTests PRIVATE "/STACK:8388608")
     target_compile_options(KickLockMalformedStateTests PRIVATE "$<$<CONFIG:Debug>:/O2>")

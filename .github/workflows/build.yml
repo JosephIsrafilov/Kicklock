@@ -30,25 +30,9 @@ jobs:
           cmake --build build --config Release --parallel 4
       - name: Run all CTest suites and pluginval strictness 10
         run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
-      - name: Zip VST3
+      - name: Package and verify Windows VST3
         shell: pwsh
-        run: |
-          $stage = Join-Path $env:RUNNER_TEMP "kicklock-windows-package"
-          Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item -LiteralPath "build/KickLock_artefacts/Release/VST3/KickLock.vst3" -Destination (Join-Path $stage "KickLock.vst3") -Recurse
-          Copy-Item -LiteralPath "README.md", "CHANGELOG.md" -Destination $stage
-          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "KickLock-Windows-VST3.zip"
-      - name: Verify Windows VST3 artifact
-        shell: pwsh
-        run: |
-          $extract = Join-Path $env:RUNNER_TEMP "kicklock-windows-artifact"
-          Expand-Archive -Path "KickLock-Windows-VST3.zip" -DestinationPath $extract -Force
-          $bundles = @(Get-ChildItem -Path $extract -Recurse -Directory -Filter "KickLock.vst3")
-          if ($bundles.Count -ne 1) { throw "Expected exactly one KickLock.vst3 bundle; found $($bundles.Count)." }
-          $module = Join-Path $bundles[0].FullName "Contents/x86_64-win/KickLock.vst3"
-          if (-not (Test-Path -LiteralPath $module) -or (Get-Item -LiteralPath $module).Length -le 0) { throw "Windows VST3 module is missing or empty: $module" }
-          "- Artifact smoke: VERIFIED (Windows VST3 ZIP extracts to one non-empty bundle)" | Add-Content $env:GITHUB_STEP_SUMMARY
+        run: ./scripts/package-windows-vst3.ps1 -BuildDir build -OutputZip KickLock-Windows-VST3.zip
       - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v4
         with:

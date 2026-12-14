@@ -21,6 +21,7 @@ public:
     void resized() override;
     void timerCallback() override;
 
+    void setFrozen(bool held) { if (held) stopTimer(); else startTimerHz(30); }
     void setSampleRate (double newSampleRate);
     void setColours (juce::Colour mainCol, juce::Colour sideCol);
     bool hasPublishedSpectrumForTesting() const noexcept

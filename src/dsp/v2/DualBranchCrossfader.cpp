@@ -6,7 +6,8 @@ namespace kicklock::v2
 void DualBranchCrossfader::prepare(double rate, int count, double fadeMs) noexcept
 {
     channels = std::clamp(count, 1, 2);
-    length = detail::fadeLength(rate, fadeMs);
+    normalLength = detail::fadeLength(rate, fadeMs);
+    arcLength = detail::fadeLength(rate, 10);
     reset();
 }
 
@@ -21,6 +22,8 @@ DualBranchCrossfader::Vector DualBranchCrossfader::vectorFor(double radians, Mod
 
 void DualBranchCrossfader::reset(double radians, Mode mode) noexcept
 {
+    arc = false;
+    length = normalLength;
     from = to = vectorFor(radians, mode);
     initialSlope = {0, 0};
     position = length;
@@ -29,6 +32,11 @@ void DualBranchCrossfader::reset(double radians, Mode mode) noexcept
 DualBranchCrossfader::Vector DualBranchCrossfader::currentVector() const noexcept
 {
     const double u = static_cast<double>(position) / length;
+    if (arc)
+    {
+        const double angle = startAngle + turn * u * u * (3 - 2 * u);
+        return {std::cos(angle), std::sin(angle)};
+    }
     const double alpha = detail::raisedCosine(u);
     const double carry = u * (1 - u) * (1 - u) * length;
     return { std::lerp(from.cosine, to.cosine, alpha) + carry * initialSlope.cosine,
@@ -49,6 +57,15 @@ void DualBranchCrossfader::setPhase(double radians, Mode mode) noexcept
     initialSlope = position == length ? Vector {0, 0}
         : Vector { (to.cosine - from.cosine) * alphaSlope + carrySlope * initialSlope.cosine,
                    (to.sine - from.sine) * alphaSlope + carrySlope * initialSlope.sine };
+    // Turn around the unit circle instead of fading through zero at 180 degrees.
+    // Finish an interrupted linear blend without snapping its gain to unity.
+    arc = mode == Mode::arc && (arc || position == length);
+    length = arc ? arcLength : normalLength;
+    if (arc)
+    {
+        startAngle = std::atan2(base.sine, base.cosine);
+        turn = std::remainder(radians - startAngle, 2 * detail::pi);
+    }
     from = base;
     to = target;
     position = 0;

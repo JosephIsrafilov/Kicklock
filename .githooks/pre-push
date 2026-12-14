@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+head=$(git rev-parse HEAD)
+check=no
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$local_ref" != '(delete)' ] || continue
+    if [ "$(git rev-parse "$local_sha^{commit}")" != "$head" ]; then
+        echo 'Pre-push checks only support the checked-out commit. Check out the ref first.' >&2
+        exit 1
+    fi
+    check=yes
+done
+[ "$check" = yes ] || exit 0
+changes=$(git status --porcelain --untracked-files=normal)
+if [ -n "$changes" ]; then
+    echo 'Commit or stash changes first, or run pre_push.cmd manually to test the working tree.' >&2
+    exit 1
+fi
+exec ./pre_push.cmd

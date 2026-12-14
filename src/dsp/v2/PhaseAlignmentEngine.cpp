@@ -39,6 +39,14 @@ void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode lat
     hilbertInputDelay = usesIir() ? 0 : latency - hilbertFir.getLatencySamples();
     taperInputDelay = mode == LatencyMode::Studio ? latency - studioTaper.getLatencySamples() : latency;
 
+    if (mode == LatencyMode::Studio)
+    {
+        hilbertIir.prepare(rate, channels, true);
+        energyMix.prepare(rate);
+        for (int ch = 0; ch < channels; ++ch)
+            energyDelay[ch].resize(static_cast<std::size_t>(latency + 1));
+    }
+    smartWindow = samples(80);
     detector.prepare(rate);
     crossfader.prepare(rate, channels, usesIir() ? liveFadeMs : 12);
     taperMix.prepare(rate);
@@ -59,6 +67,7 @@ void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode lat
 void PhaseAlignmentEngine::reset() noexcept
 {
     clock = 0;
+    returnToDry = -1;
     lastFollow = -retrigger;
     learnedAngle = 0;
     inverted = false;
@@ -78,6 +87,9 @@ void PhaseAlignmentEngine::reset() noexcept
         hilbertFir.reset();
     if (mode == LatencyMode::Studio)
     {
+        hilbertIir.reset();
+        energyMix.reset(usesEnergy16());
+        for (auto& line : energyDelay) std::fill(line.begin(), line.end(), Pair {});
         studioTaper.setPhase(0);
         studioTaper.reset();
     }
@@ -105,7 +117,17 @@ void PhaseAlignmentEngine::setSettings(Settings next) noexcept
         followSums = {};
         lastFollow = clock - retrigger;
     }
+    const bool wasSmart = usesSmartAuto();
+    const bool wasEnergy16 = usesEnergy16();
     settings = next;
+    if (wasEnergy16 != usesEnergy16() || wasSmart != usesSmartAuto())
+    {
+        returnToDry = -1;
+        eventCount = 0;
+        detector.reset();
+        energyMix.setBypassed(usesEnergy16());
+        learnedAngle = 0;
+    }
     taperMix.setBypassed(settings.rotation == RotationMode::SubTaper);
     const double retriggerMs = MusicalTime::milliseconds(settings.retriggerUnit, settings.retriggerMs, settings.bpm);
     const double holdMs = std::clamp(finiteOr(retriggerMs, 100), 20.0, 1000.0);
@@ -149,6 +171,8 @@ void PhaseAlignmentEngine::applyAngle() noexcept
         else
             liveTaper.setPhase(angle, referenceHz);
     }
+    else if (usesEnergy16() || usesSmartAuto())
+        crossfader.setPhase(angle, DualBranchCrossfader::Mode::arc);
     else
         crossfader.setPhase(angle, settings.rotation == RotationMode::Light
                                      ? DualBranchCrossfader::Mode::light : DualBranchCrossfader::Mode::full);
@@ -156,7 +180,8 @@ void PhaseAlignmentEngine::applyAngle() noexcept
 
 void PhaseAlignmentEngine::detect(double left, double right) noexcept
 {
-    if (!detector.processSample(left, right))
+    const bool energy16 = usesEnergy16();
+    if (!detector.processSample(left, right, energy16, usesSmartAuto()))
         return;
     ++telemetry.detectedHits;
     telemetry.lastOnset = clock;
@@ -167,7 +192,7 @@ void PhaseAlignmentEngine::detect(double left, double right) noexcept
 
     const bool live = usesIir();
     const bool liveBody = live && settings.align == AlignMode::PerHit;
-    const double widthMs = live ? 20
+    const double widthMs = energy16 ? 60 : live ? 20
                                 : mode == LatencyMode::Studio ? 64 : 32;
     if (liveBody)
     {
@@ -181,16 +206,38 @@ void PhaseAlignmentEngine::detect(double left, double right) noexcept
     const int center = samples(std::min(optimizeMs, mode == LatencyMode::Short ? 32.0 : 80.0));
     const int nominalStart = live ? 0 : center - hannWidth / 2;
     const int first = std::max(0, nominalStart);
-    const int end = std::min(limit, nominalStart + hannWidth);
-    pending[eventCount++] = {clock, clock + end - 1, end - first, first - nominalStart, hannWidth, {}};
+    const int end = energy16 ? nominalStart + hannWidth : std::min(limit, nominalStart + hannWidth);
+    pending[eventCount++] = {clock, clock + end - 1, end - first, first - nominalStart, hannWidth, {}, energy16};
 }
 
 void PhaseAlignmentEngine::collect(double kick, double bassI, double bassQ) noexcept
 {
+    // Keep a previous hit from colouring the next bass-only phrase.
+    if (clock == returnToDry)
+    {
+        learnedAngle = 0;
+        applyAngle();
+        returnToDry = -1;
+    }
     for (int index = 0; index < eventCount;)
     {
         auto& event = pending[index];
-        if (usesIir())
+        if (event.energy16)
+        {
+            const auto offset = clock - (event.end + 1 - event.width);
+            if (offset >= 0 && clock <= event.end)
+            {
+                const double t = (double(offset) + event.hannOffset) / event.hannWidth - 0.5;
+                const double weight = std::exp(-0.5 * t * t);
+                const auto pos = static_cast<std::size_t>(clock) % kickDelay.size();
+                for (int ch = 0; ch < channels; ++ch)
+                {
+                    const auto pair = energyDelay[ch][pos];
+                    event.energy[ch].add(kickDelay[pos], pair.i, pair.q, weight);
+                }
+            }
+        }
+        else if (usesIir())
         {
             const auto first = event.end + 1 - event.width;
             if (clock >= first)
@@ -203,7 +250,12 @@ void PhaseAlignmentEngine::collect(double kick, double bassI, double bassQ) noex
                 event.sums.add(kick, bassI, bassQ, w);
             }
         }
-        if (clock != event.end)
+        // For late targets finish the requested window rather than dropping its tail.
+        // In Smart Auto the FFT covers the first 80 ms. The remaining lookahead
+        // places the 10 ms phase turn just before the audible onset.
+        const auto decisionTime = usesSmartAuto() ? event.onset + smartWindow - 1
+            : event.energy16 ? std::max(event.end, event.onset + latency) : event.end;
+        if (clock != decisionTime)
         {
             ++index;
             continue;
@@ -211,7 +263,9 @@ void PhaseAlignmentEngine::collect(double kick, double bassI, double bassQ) noex
 
         auto sums = event.sums;
         Estimate estimate;
-        if (usesIir())
+        if (event.energy16)
+            estimate = AnalyticPhaseEstimator::Energy16::best(event.energy, channels);
+        else if (usesIir())
             estimate = estimator.evaluate(sums, inverted);
         else
         {
@@ -222,8 +276,18 @@ void PhaseAlignmentEngine::collect(double kick, double bassI, double bassQ) noex
                 orderedKick[i] = kickHistory[(next + i) % size];
                 orderedBass[i] = bassHistory[(next + i) % size];
             }
-            estimate = estimator.lookahead(orderedKick, orderedBass, static_cast<int>(size) - event.width,
-                                           event.width, event.hannOffset, event.hannWidth, inverted, sums);
+            const int first = static_cast<int>(size) - event.width - static_cast<int>(clock - event.end);
+            estimate = estimator.lookahead(orderedKick, orderedBass, first, event.width, event.hannOffset,
+                                           event.hannWidth, inverted, sums, usesSmartAuto() ? smartWindow : 0);
+            if (usesSmartAuto())
+            {
+                returnToDry = event.onset + latency + samples(180);
+                if (!estimate.valid)
+                {
+                    learnedAngle = 0;
+                    applyAngle();
+                }
+            }
             if (estimate.valid && settings.align == AlignMode::PerHit && settings.rotation == RotationMode::Light)
                 protectLightPolarity(event, estimate);
         }
@@ -393,6 +457,34 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
         }
         else
             hilbertFir.feedSampleOnly(ip);
+    }
+
+    if (studio)
+    {
+        // Analyze the exact all-pass pair used for output, before the host delay.
+        // Keep both paths warm so switching Energy 16 does not reset a waveform.
+        const double x[] {bass[0][frame], channels == 2 ? bass[1][frame] : 0.0};
+        double di[2] {}, dq[2] {};
+        const double* input[] {&x[0], &x[1]};
+        double* outI[] {&di[0], &di[1]};
+        double* outQ[] {&dq[0], &dq[1]};
+        hilbertIir.process(input, outI, outQ, 1);
+        const float mix = energyMix.nextMix();
+        const auto whole = static_cast<int>(latency - firAdvance);
+        const auto fraction = static_cast<float>(latency - firAdvance - whole);
+        for (int ch = 0; ch < channels; ++ch)
+        {
+            auto& line = energyDelay[ch];
+            // The direct branch leads the delayed branch by a quarter cycle.
+            line[write] = {static_cast<float>(-dq[ch]), static_cast<float>(di[ch])};
+            if (mix > 0)
+            {
+                const auto a = line[delayed(whole)];
+                const auto b = fraction == 0 ? a : line[delayed(whole + 1)];
+                i[ch] = std::lerp(i[ch], std::lerp(a.i, b.i, fraction), mix);
+                q[ch] = std::lerp(q[ch], std::lerp(a.q, b.q, fraction), mix);
+            }
+        }
     }
 
     // These three identical low-pass instances consume the current frame.

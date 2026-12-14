@@ -15,10 +15,13 @@ constexpr std::array<const char*, 10> notes {"ms", "1/32", "1/16", "1/16d", "1/1
 }
 
 ScopeView::ScopeView(KickLockAudioProcessor& p, const KickLockV2LookAndFeel& skin)
-    : processor(p), look(skin),
+    : processor(p), look(skin), rolling(p.scopeFifo, p.getTriggeredHitCapture()),
       marker(*p.apvts.getParameter("v2_optimize_at_ms"), [this](float v) { optimizeMs = v; repaint(); }),
       syncAttachment(*p.apvts.getParameter("v2_optimize_at_sync"), [this](float v) { sync = choiceIndex(v, 9); repaint(); }),
-      duckAttachment(*p.apvts.getParameter("v2_duck_mode"), [this](float v) { duckMode = choiceIndex(v, 2); repaint(); })
+      duckAttachment(*p.apvts.getParameter("v2_duck_mode"), [this](float v) { duckMode = choiceIndex(v, 2); repaint(); }),
+      modeAttachment(*p.apvts.getParameter("scopeViewMode"), [this](float v) {
+          selectMode(scopeViewModeFromChoiceIndex(choiceIndex(v, 4)));
+      })
 {
     setName("Trigger-Locked Oscilloscope");
     for (auto* button : {&ghost, &sum, &zoom, &freeze})
@@ -27,6 +30,18 @@ ScopeView::ScopeView(KickLockAudioProcessor& p, const KickLockV2LookAndFeel& ski
         button->setClickingTogglesState(true);
         addAndMakeVisible(*button);
     }
+    modeMenu.setName("Scope View");
+    modeMenu.setTooltip("Choose how to compare the bass and kick");
+    const auto choices = p.apvts.getParameter("scopeViewMode")->getAllValueStrings();
+    for (int i = 0; i < choices.size(); ++i)
+        modeMenu.addItem(choices[scopeViewModeToChoiceIndex(scopeViewModeFromUiIndex(i))], i + 1);
+    modeMenu.onChange = [this] {
+        const auto mode = scopeViewModeFromUiIndex(modeMenu.getSelectedItemIndex());
+        modeAttachment.setValueAsCompleteGesture(float(scopeViewModeToChoiceIndex(mode)));
+    };
+    addAndMakeVisible(modeMenu);
+    addChildComponent(rolling);
+    modeAttachment.sendInitialUpdate();
     ghost.setTooltip("Show the unprocessed bass waveform");
     sum.setTooltip("Show Kick + Bass and highlight samples above 0 dBFS");
     zoom.setTooltip(juce::String::fromUTF8("Extend the vertical scale to ±2.0 (+6 dBFS)"));
@@ -34,17 +49,60 @@ ScopeView::ScopeView(KickLockAudioProcessor& p, const KickLockV2LookAndFeel& ski
     ghost.onClick = [this] { processor.setShowGhost(ghost.getToggleState()); repaint(); };
     sum.onClick = [this] { processor.setShowSum(sum.getToggleState()); repaint(); };
     zoom.onClick = [this] { processor.setNegativeVZoom(zoom.getToggleState()); repaint(); };
-    freeze.onClick = [this] { if (!freeze.getToggleState()) setFrame(latest); };
+    freeze.onClick = [this] {
+        const bool held = freeze.getToggleState();
+        rolling.setFrozen(held);
+        if (spectrum) spectrum->setFrozen(held);
+        if (!held) setFrame(latest);
+    };
     syncPreferences();
     marker.sendInitialUpdate();
     syncAttachment.sendInitialUpdate();
     duckAttachment.sendInitialUpdate();
 }
 
-ScopeView::~ScopeView() { if (dragging) marker.endGesture(); }
+ScopeView::~ScopeView()
+{
+    processor.setSpectrumCaptureEnabled(false);
+    if (dragging) marker.endGesture();
+}
+
+void ScopeView::selectMode(ScopeViewMode mode)
+{
+    modeMenu.setSelectedItemIndex(uiIndexFromScopeViewMode(mode), juce::dontSendNotification);
+    const bool triggered = mode == ScopeViewMode::Triggered;
+    const bool fft = mode == ScopeViewMode::Spectrum;
+    for (auto* button : {&ghost, &sum, &zoom}) button->setVisible(triggered);
+    rolling.setVisible(!triggered && !fft);
+    if (rolling.isVisible()) rolling.setViewMode(mode);
+    if (fft && !spectrum)
+    {
+        spectrum = std::make_unique<SpectrumAnalyzer>(processor.spectrumFifo);
+        spectrum->setName("Spectrum Analyzer");
+        spectrum->setFrozen(freeze.getToggleState());
+        addAndMakeVisible(*spectrum);
+        spectrumRate = 0;
+    }
+    processor.setSpectrumCaptureEnabled(fft);
+    if (!fft) spectrum.reset();
+    syncPreferences();
+    resized();
+    repaint();
+}
 
 void ScopeView::syncPreferences()
 {
+    const auto rate = processor.getSampleRate();
+    if (rolling.isVisible())
+    {
+        if (rate > 0) rolling.setTimebase(rate, processor.getScopeDecimationFactor());
+        rolling.setTempoInfo(processor.getLatestBpm(), processor.isTempoAvailable());
+    }
+    if (spectrum && rate > 0 && rate != spectrumRate)
+    {
+        spectrumRate = rate;
+        spectrum->setSampleRate(rate);
+    }
     const bool changed = ghost.getToggleState() != processor.getShowGhost()
         || sum.getToggleState() != processor.getShowSum() || zoom.getToggleState() != processor.getNegativeVZoom();
     ghost.setToggleState(processor.getShowGhost(), juce::dontSendNotification);
@@ -68,6 +126,10 @@ void ScopeView::setFrame(const kicklock::v2::ScopeFrame& next)
 
 void ScopeView::resized()
 {
+    modeMenu.setBounds(15, 10, 156, 26);
+    const auto area = getLocalBounds().withTrimmedTop(40).reduced(6, 4);
+    rolling.setBounds(area);
+    if (spectrum) spectrum->setBounds(area);
     int x = getWidth() - 15;
     for (auto [button, width] : {std::pair{&freeze, 57}, {&zoom, 76}, {&sum, 48}, {&ghost, 53}})
     {
@@ -115,9 +177,7 @@ void ScopeView::paint(juce::Graphics& g)
     const auto y = [&](float sample) { return centre - plot.getHeight() * 0.5f * sample / extent; };
     const auto x = [&](int i) { return plot.getX() + plot.getWidth() * float(i) / float(n - 1); };
     panel(g, getLocalBounds().toFloat(), p);
-    g.setColour(p.accent);
-    g.fillEllipse(16, 19, 6, 6);
-    text(g, "TRIGGER-LOCKED SCOPE", {30, 11, 232, 22}, p.text, 14.f, juce::Justification::centredLeft, true);
+    if (rolling.isVisible() || spectrum) return;
     text(g, frame.triggerLocked ? "ONSET LOCK" : "TIME DOMAIN", {240, 11, 110, 22}, p.muted, 10.5f);
     auto legend = [&](int start, juce::Colour colour, const char* title, int width)
     {
@@ -162,7 +222,10 @@ void ScopeView::paint(juce::Graphics& g)
         const juce::Graphics::ScopedSaveState clip(g);
         g.reduceClipRegion(plot.getSmallestIntegerContainer());
         const int mode = choiceIndex(processor.apvts.getRawParameterValue("v2_latency_mode")->load(), 2);
-        const float halfWindow = mode == 0 ? 32.f : 16.f;
+        const bool energy16 = mode == 0 && processor.apvts.getRawParameterValue("v2_energy16")->load() > 0.5f
+            && processor.apvts.getRawParameterValue("v2_align_mode")->load() == 0
+            && processor.apvts.getRawParameterValue("v2_rotation_mode")->load() == 0;
+        const float halfWindow = energy16 ? 30.f : mode == 0 ? 32.f : 16.f;
         const float ms = markerMs();
         const float left = std::clamp(timeX(std::max(0.f, ms - halfWindow)), plot.getX(), plot.getRight());
         const float right = std::clamp(timeX(ms + halfWindow), left, plot.getRight());

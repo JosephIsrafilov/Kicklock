@@ -170,7 +170,7 @@ void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual) noex
     }
     for (std::size_t i = 0; i < controls.size(); ++i)
         smoothed[i].setTargetValue(parameters[i]->load(std::memory_order_relaxed));
-    for (auto p : {Align, Latency, Rotation, OptimizeSync, RetriggerSync, Duck, Mono, Guard, Listen, Bypass})
+    for (auto p : {Align, Latency, Rotation, OptimizeSync, RetriggerSync, Duck, Mono, Guard, Listen, Bypass, Energy16, SmartAuto})
         controls[p] = smoothed[p].getTargetValue();
 
     bypass.setBypassed(forcedBypass || controls[Bypass] > 0.5f);
@@ -198,6 +198,8 @@ void ProcessorChain::updateControls() noexcept
     PhaseAlignmentEngine::Settings settings;
     settings.align = static_cast<PhaseAlignmentEngine::AlignMode>(choiceIndex(controls[Align], 2));
     settings.rotation = static_cast<PhaseAlignmentEngine::RotationMode>(choiceIndex(controls[Rotation], 2));
+    settings.smartAuto = controls[SmartAuto] > 0.5f;
+    settings.energy16 = controls[Energy16] > 0.5f;
     settings.thresholdDb = controls[Threshold];
     settings.optimizeAtMs = controls[Optimize];
     settings.optimizeUnit = static_cast<MusicalTime::Unit>(choiceIndex(controls[OptimizeSync], 9));

@@ -117,16 +117,16 @@ void KickLockAudioProcessor::processV2Block(juce::AudioBuffer<float>& buffer, bo
             const bool onset = transientDetector.processSample(0.8f * alignedKickLow + 0.2f * result.kick);
             transientPunchMeter.pushSample(alignedKickLow, processedBassLow, onset);
             hitCapture.pushSample(result.processed, result.kick, onset);
-            if (++scopeDecimationCounter >= scopeDecimationFactor)
-            {
-                scopeDecimationCounter = 0;
-                scopeFifo.pushSample(result.processed, result.kick);
-                rawScopeFifo.pushSample((bass[0] + bass[1]) / static_cast<float>(channels), kick);
-            }
-            if (spectrum)
-                spectrumFifo.pushSample(left[n], right != nullptr ? right[n] : left[n],
-                    result.kick, result.kick, channels, sideChannels);
         }
+        if (++scopeDecimationCounter >= scopeDecimationFactor)
+        {
+            scopeDecimationCounter = 0;
+            scopeFifo.pushSample(result.processed, result.kick);
+            rawScopeFifo.pushSample((bass[0] + bass[1]) / static_cast<float>(channels), kick);
+        }
+        if (spectrum)
+            spectrumFifo.pushSample(left[n], right != nullptr ? right[n] : left[n],
+                result.kick, result.kick, channels, sideChannels);
     }
     sidechainReferenceAvailable.store(present, std::memory_order_relaxed);
 }

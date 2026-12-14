@@ -147,7 +147,21 @@ private:
         auto* scope = named<kicklock::ui::v2::ScopeView>(*editor, "Trigger-Locked Oscilloscope");
         expect(factory && scope);
         if (!factory || !scope) return;
-        expectEquals(factory->getNumItems(), 6);
+        expectEquals(factory->getNumItems(), 8);
+        expectEquals(factory->getText(), juce::String("Smart Auto"));
+        expectEquals(get(p, "v2_smart_auto"), 1.f);
+        expect(click(*editor, "Smart Auto", true));
+        expectEquals(get(p, "v2_smart_auto"), 0.f);
+        factory->setSelectedId(7, juce::sendNotificationSync);
+        expectEquals(get(p, "v2_energy16"), 1.f);
+        expect(click(*editor, "Energy 16", true));
+        expectEquals(get(p, "v2_energy16"), 0.f);
+        expectEquals(get(p, "v2_align_mode"), 0.f);
+        expectEquals(get(p, "v2_latency_mode"), 0.f);
+        expectEquals(get(p, "v2_rotation_mode"), 0.f);
+        expectWithinAbsoluteError(get(p, "v2_threshold_db"), -15.f, 0.01f);
+        expectWithinAbsoluteError(get(p, "v2_optimize_at_ms"), 70.f, 0.01f);
+        expectWithinAbsoluteError(get(p, "v2_retrigger_ms"), 100.f, 0.01f);
         factory->setSelectedId(5, juce::sendNotificationSync);
         expectEquals(get(p, "v2_latency_mode"), 2.f);
         expect(click(*editor, "STUDIO 96ms"));
@@ -282,6 +296,34 @@ private:
         render(240 * 256);
         expect(editor.updateTelemetry(3.0));
         expect(scope->displayedSequence() > beforeFreeze);
+
+        beginTest("Scope menu, persisted choice order, FFT capture and Freeze");
+        auto* menu = named<juce::ComboBox>(editor, "Scope View");
+        expect(menu && menu->getNumItems() == 5);
+        if (!menu) return;
+        const char* labels[] {"Triggered", "Free-run", "Phase Delta", "Separate", "Spectrum"};
+        const int ids[] {0, 1, 2, 4, 3};
+        for (int i = 0; i < 5; ++i)
+        {
+            menu->setSelectedItemIndex(i, juce::sendNotificationSync);
+            expectEquals(menu->getText(), juce::String(labels[i]));
+            expectEquals(get(p, "scopeViewMode"), float(ids[i]));
+            expect(named(editor, "Ghost")->isVisible() == (i == 0));
+            expect(scope->createComponentSnapshot(scope->getLocalBounds()).isValid());
+        }
+        auto* fft = named<SpectrumAnalyzer>(editor, "Spectrum Analyzer");
+        expect(fft != nullptr);
+        if (!fft) return;
+        render(360 * 256);
+        for (int i = 0; i < 100 && !fft->hasPublishedSpectrumForTesting(); ++i) juce::Thread::sleep(5);
+        expect(fft->hasPublishedSpectrumForTesting());
+        expect(click(editor, "Freeze", true) && !fft->isTimerRunning());
+        expect(click(editor, "Freeze", true) && fft->isTimerRunning());
+        set(p, "scopeViewMode", 4);
+        expectEquals(menu->getText(), juce::String("Separate"));
+        expect(named(editor, "Spectrum Analyzer") == nullptr);
+        set(p, "scopeViewMode", 0);
+        expect(named(editor, "Ghost")->isVisible());
         p.releaseResources();
     }
 

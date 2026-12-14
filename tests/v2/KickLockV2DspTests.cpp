@@ -549,6 +549,110 @@ void testRealtime()
 }
 using Engine = PhaseAlignmentEngine;
 
+void testEnergy16()
+{
+    using Energy = AnalyticPhaseEstimator::Energy16;
+    for (int step = -7; step <= 8; ++step)
+    {
+        const double target = step * pi / 8;
+        std::array<Energy, 2> sums {};
+        for (int i = 0; i < 960; ++i)
+        {
+            const double phase = 2 * pi * i / 960;
+            sums[0].add(std::sin(phase + target + 0.06), std::sin(phase), -std::cos(phase), 1);
+        }
+        const auto result = Energy::best(sums, 1);
+        check(result.valid && std::abs(std::remainder(result.radians - target, 2 * pi)) < 1e-6,
+              "Energy 16 selects the constructive sector for off-grid phase");
+    }
+    check(!Energy::best({}, 2).valid, "Energy 16 rejects silence");
+}
+
+void testEnergy16Timing()
+{
+    Engine engine;
+    engine.prepare(48000, 1, Engine::LatencyMode::Studio);
+    Engine::Settings settings;
+    settings.energy16 = true;
+    settings.thresholdDb = -15;
+    settings.optimizeAtMs = 36;
+    engine.setSettings(settings);
+    constexpr int count = 24000, onset = 12000;
+    std::vector<float> bass(count), kick(count), output(count);
+    for (int i = 0; i < count; ++i)
+    {
+        bass[i] = float(0.35 * std::sin(2 * pi * 50 * i / 48000));
+        if (i >= onset) kick[i] = -0.1f * bass[i];
+    }
+    const float* in[] {bass.data()};
+    float* out[] {output.data()};
+    engine.process(in, kick.data(), nullptr, out, nullptr, count);
+    const auto& state = engine.getTelemetry();
+    check(state.detectedHits == 1 && state.validHits == 1, "Energy 16 detects a quiet transient");
+    check(state.lastDecision == state.lastOnset + engine.getLatencySamples(),
+          "Energy 16 turns at the delayed onset, not the analysis window end");
+    double cross = 0;
+    for (int n = onset + 960; n < onset + 2880; ++n)
+        cross += output[n + engine.getLatencySamples()] * kick[n];
+    check(cross > 0, "Energy 16 produces constructive output for quiet antiphase kick");
+
+    engine.reset();
+    settings.optimizeAtMs = 70;
+    engine.setSettings(settings);
+    engine.process(in, kick.data(), nullptr, out, nullptr, count);
+    check(state.validHits == 1 && state.lastDecision - state.lastOnset == 4799,
+          "Energy 16 includes the tail of the 40-100 ms window");
+
+    DualBranchCrossfader fade;
+    fade.prepare(48000, 2);
+    fade.setPhase(pi, DualBranchCrossfader::Mode::arc);
+    std::array<float, 481> unit, zero {}, a {}, b {};
+    unit.fill(1);
+    const float* i[] {unit.data(), zero.data()};
+    const float* q[] {zero.data(), unit.data()};
+    float* y[] {a.data(), b.data()};
+    fade.process(i, q, y, 481);
+    bool constant = true;
+    for (int n = 0; n <= 480; ++n)
+        constant &= std::abs(a[n] * a[n] + b[n] * b[n] - 1) < 1e-5;
+    check(constant && a[0] == 1 && a[480] == -1, "Energy 16 preserves vector length across a 10 ms inversion");
+}
+
+void testSmartAuto()
+{
+    for (const int rate : {44100, 48000, 96000})
+    {
+        Engine engine;
+        engine.prepare(rate, 1, Engine::LatencyMode::Studio);
+        Engine::Settings settings;
+        settings.smartAuto = true;
+        engine.setSettings(settings);
+        const int start = rate / 5, latency = engine.getLatencySamples();
+        std::vector<float> bass(rate), kick(rate), output(rate);
+        const float* in[] {bass.data()};
+        float* out[] {output.data()};
+        for (int n = 0; n < rate; ++n) bass[n] = float(0.4 * std::sin(2 * pi * 50 * n / rate));
+        for (float sign : {0.f, 1.f, -1.f})
+        {
+            engine.reset();
+            for (int n = start; n < start + rate / 8; ++n) kick[n] = sign * bass[n];
+            engine.process(in, kick.data(), nullptr, out, nullptr, rate);
+            const int tail = sign < 0 ? start + rate / 4 : 0;
+            float error = 0;
+            for (int n = tail; n < rate - latency; ++n)
+                error = std::max(error, std::abs(bass[n] - output[n + latency]));
+            check(engine.getTelemetry().detectedHits == (sign == 0 ? 0 : 1), "Smart Auto does not retrigger a sustained hit");
+            check(error == 0, "Smart Auto preserves clean hits and returns to dry between hits");
+            if (sign < 0)
+            {
+                double cross = 0;
+                for (int n = start; n < start + rate / 12; ++n) cross += kick[n] * output[n + latency];
+                check(cross > 0, "Smart Auto repairs cancellation");
+            }
+        }
+    }
+}
+
 void testPhaseConventionAndBasis()
 {
     constexpr int frames = 32768;
@@ -1557,6 +1661,19 @@ void testProcessorIntegration()
     };
     const auto get = [&](const char* id) { return state.getRawParameterValue(id)->load(); };
 
+    check(get("v2_smart_auto") == 1 && processor.getCurrentProgram() == 7, "Smart Auto on a new instance");
+    juce::MemoryBlock previousV2;
+    auto previousState = state.copyState();
+    previousState.setProperty("stateVersion", 2, nullptr);
+    previousState.removeChild(previousState.getChildWithProperty("id", "v2_smart_auto"), nullptr);
+    juce::AudioProcessor::copyXmlToBinary(*previousState.createXml(), previousV2);
+    processor.setStateInformation(previousV2.getData(), int(previousV2.getSize()));
+    check(get("v2_smart_auto") == 0 && get("v2_align_mode") == 0, "old v2 Per-Hit stays classic");
+    processor.setCurrentProgram(7);
+    processor.getStateInformation(previousV2);
+    set("v2_smart_auto", 0);
+    processor.setStateInformation(previousV2.getData(), int(previousV2.getSize()));
+    check(get("v2_smart_auto") == 1, "Smart Auto survives v2 state restore");
     auto xml = juce::parseXML(R"(<PARAMETERS compareActiveSlot="0" compareSlot0DelayMs="2.75"
         compareSlot1DelayMs="-1.5"><PARAM id="delay_ms" value="2.75"/>
         <PARAM id="polarity_invert" value="1"/><PARAM id="allpass_freq" value="87"/>
@@ -1567,6 +1684,7 @@ void testProcessorIntegration()
     const bool migrated = get("v2_align_mode") == 2 && get("v2_duck_mode") == 0
         && get("v2_sub_mono_enable") == 0 && std::abs(get("delay_ms") - 2.75f) < 1e-5f
         && get("polarity_invert") == 1 && std::abs(get("allpass_freq") - 87) < 1e-4f;
+    check(get("v2_smart_auto") == 0, "old states do not opt into Smart Auto");
     check(migrated, "legacy XML migrates to Static without losing manual overrides");
 
     set("v2_manual_phase_deg", 50);
@@ -1595,11 +1713,13 @@ void testProcessorIntegration()
     check(processor.redo() && std::abs(get("v2_manual_phase_deg") - (15)) < 0.0001f, "APVTS Redo");
 
     const std::array names {"EDM Tight", "Psytrance Rolling", "Trap 808 Glide", "Techno Rumble",
-                            "Live Zero-Latency", "Neutral"};
-    check(processor.getNumPrograms() == 6, "six factory programs");
-    for (int i = 0; i != 6; ++i)
+                            "Live Zero-Latency", "Neutral", "Per-Hit 70 ms", "Smart Auto"};
+    check(processor.getNumPrograms() == 8, "eight factory programs");
+    for (int i = 0; i != processor.getNumPrograms(); ++i)
     {
         processor.setCurrentProgram(i);
+        check(get("v2_smart_auto") == (i == 7 ? 1.f : 0.f), "Smart Auto preset only");
+        check(get("v2_energy16") == (i == 6 ? 1.f : 0.f), "Energy 16 is opt-in");
         check(processor.getCurrentProgram() == i && processor.getProgramName(i) == names[i], "factory preset selection");
         if (i == 2)
             check(get("v2_align_mode") == 0, "Trap preset is Per-Hit");
@@ -1954,6 +2074,9 @@ int main(int argc, char** argv)
     testSubTaper();
     testCrossfader();
     testRealtime();
+    testEnergy16();
+    testEnergy16Timing();
+    testSmartAuto();
     testPhaseConventionAndBasis();
     testEngineSweep();
     testOptimizeAndEdm();

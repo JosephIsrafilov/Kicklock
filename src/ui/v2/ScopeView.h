@@ -1,5 +1,7 @@
 #pragma once
 #include "KickLockV2LookAndFeel.h"
+#include "../Oscilloscope.h"
+#include "../SpectrumAnalyzer.h"
 #include "../../dsp/v2/ScopeFrame.h"
 
 class KickLockAudioProcessor;
@@ -24,6 +26,7 @@ public:
     void mouseUp(const juce::MouseEvent&) override;
     void syncPreferences();
 private:
+    void selectMode(ScopeViewMode);
     float timeX(float ms) const;
     float timeAt(float x) const;
     float markerMs() const;
@@ -36,6 +39,10 @@ private:
     int sync = 0, duckMode = 0;
     bool dragging = false, hover = false;
     juce::Point<float> cursor;
-    juce::ParameterAttachment marker, syncAttachment, duckAttachment;
+    juce::ComboBox modeMenu;
+    Oscilloscope rolling;
+    std::unique_ptr<SpectrumAnalyzer> spectrum;
+    double spectrumRate = 0;
+    juce::ParameterAttachment marker, syncAttachment, duckAttachment, modeAttachment;
 };
 }

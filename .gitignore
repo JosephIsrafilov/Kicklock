@@ -1,4 +1,7 @@
 # CMake and build files
+/build-local/
+/build-validation/
+/build-validation-nmake/
 /build-codex/
 /build-codex-asan/
 /build/

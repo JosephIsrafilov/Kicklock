@@ -48,6 +48,7 @@
 #include "ui/UiFormatters.h"
 
 #include "dsp/v2/ScopeFrame.h"
+#include "dsp/v2/FactoryPresets.h"
 namespace kicklock::v2 { class ProcessorChain; }
 
 class KickLockAudioProcessor : public juce::AudioProcessor,
@@ -623,7 +624,7 @@ private:
         bool pitchTrack = false;
         int correctionModeIndex = 0;
         float dynamicStrength = 1.0f;
-        std::array<float, 19> v2Values {};
+        kicklock::v2::ParameterValues v2Values {};
     };
 
     // Rollback storage for every operation that can change the audible state
@@ -1044,7 +1045,7 @@ private:
     std::atomic<bool> bassActiveHeld { false };
     std::atomic<bool> analysisSignalUsable { false };
     std::atomic<bool> analysisMaterialReady { false };
-    int currentProgramIndex = 3;
+    int currentProgramIndex = 7;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (KickLockAudioProcessor)
 };

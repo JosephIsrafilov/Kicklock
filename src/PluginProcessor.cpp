@@ -1841,7 +1841,7 @@ void KickLockAudioProcessor::loadCompareSlotsFromState() {
       std::memory_order_release);
   currentProgramIndex = juce::jlimit(
       0, getNumPrograms() - 1,
-      (int)apvts.state.getProperty("currentProgramIndex", currentProgramIndex));
+      (int)apvts.state.getProperty("currentProgramIndex", 3));
   compareSlotsInitialised = true;
 }
 
@@ -2048,6 +2048,8 @@ void KickLockAudioProcessor::setStateInformation(const void *data,
 
     const bool version2 = (int)restoredState.getProperty("stateVersion", 0) == 2;
     auto defaults = kicklock::v2::parameterDefaults;
+    // Sessions predating Smart Auto must retain their original Per-Hit estimator.
+    defaults[kicklock::v2::SmartAuto] = 0;
     if (!version2)
     {
       defaults[kicklock::v2::Align] = 2;
@@ -2074,7 +2076,7 @@ void KickLockAudioProcessor::setStateInformation(const void *data,
                             "allpass_enable", "pitch_track", "correction_mode", "polarityInvert",
                             "phaseFilterEnabled", "v2_align_mode", "v2_latency_mode", "v2_rotation_mode",
                             "v2_optimize_at_sync", "v2_retrigger_sync", "v2_duck_mode",
-                            "v2_sub_mono_enable", "v2_peak_guard", "v2_listen_mode", "v2_bypass" }) {
+                            "v2_sub_mono_enable", "v2_peak_guard", "v2_listen_mode", "v2_bypass", "v2_energy16", "v2_smart_auto" }) {
       if (hasParameterState(id)) {
         if (auto* parameter = apvts.getParameter(id)) {
           const float value = (float)getParameterStateValue(id);

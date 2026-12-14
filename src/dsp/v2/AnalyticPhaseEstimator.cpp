@@ -59,6 +59,52 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::evaluate(const Accumulato
              signedCorrelation < -0.05 || (wasInverted && signedCorrelation <= 0.05) };
 }
 
+void AnalyticPhaseEstimator::Energy16::add(double kick, double i, double q, double weight) noexcept
+{
+    terms.add(kick, i, q, weight);
+    qq += weight * q * q;
+    iq += weight * i * q;
+}
+
+AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::Energy16::best(
+    const std::array<Energy16, 2>& sums, int channels) noexcept
+{
+    Result result;
+    double bestScore = -1;
+    for (int ch = 0; ch < channels; ++ch)
+    {
+        const auto& t = sums[ch].terms;
+        if (t.kickEnergy > t.weight * 1e-12 && t.bassEnergy > t.weight * 1e-12)
+        {
+            result.valid = true;
+            result.coherence = std::max(result.coherence, evaluate(t, false).coherence);
+        }
+    }
+    if (!result.valid) return result;
+
+    // Expand the weighted energy of kick + I*cos(angle) - Q*sin(angle).
+    // Add channel magnitudes, not waveforms: opposite stereo phases must not null.
+    for (int j = 0; j < 16; ++j)
+    {
+        const double angle = j * detail::pi / 8;
+        const double c = std::cos(angle), s = std::sin(angle);
+        double score = 0;
+        for (int ch = 0; ch < channels; ++ch)
+        {
+            const auto& t = sums[ch].terms;
+            const double power = t.kickEnergy + c * c * t.bassEnergy + s * s * sums[ch].qq
+                               + 2 * (c * t.c + s * t.s - c * s * sums[ch].iq);
+            score += std::sqrt(std::max(0.0, power));
+        }
+        if (score > bestScore)
+        {
+            bestScore = score;
+            result.radians = std::remainder(angle, 2 * detail::pi);
+        }
+    }
+    return result;
+}
+
 void AnalyticPhaseEstimator::prepare(double sampleRate)
 {
     rate = sampleRate;
@@ -97,7 +143,7 @@ void AnalyticPhaseEstimator::transform(bool inverse) noexcept
 
 AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const double> kick,
     std::span<const double> bass, int first, int count, int hannOffset, int hannWidth,
-    bool wasInverted, Accumulator& sums) noexcept
+    bool wasInverted, Accumulator& sums, int bodySamples) noexcept
 {
     sums = {};
     const int size = getTransformSize();
@@ -120,6 +166,37 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const
     {
         const double w = weight(i);
         sums.add(kick[first + i], bass[first + i], work[first + i].imag(), w);
+    }
+
+    if (bodySamples > 0 && bodySamples <= size)
+    {
+        // Score constructive interference, not bass loudness. Reject angles
+        // that help the target window by sacrificing the body of the hit.
+        Accumulator body;
+        for (int i = size - bodySamples; i < size; ++i)
+            body.add(kick[i], bass[i], work[i].imag());
+        auto decision = evaluate(body, wasInverted);
+        if (!decision.valid) return decision;
+        const auto power = [](const Accumulator& a, double angle)
+        {
+            return a.kickEnergy + a.bassEnergy + 2 * (a.c * std::cos(angle) + a.s * std::sin(angle));
+        };
+        const double dry = power(body, 0);
+        const double target = power(sums, 0);
+        // Require at least 0.5 dB improvement over unprocessed audio.
+        double best = (dry + target) * std::pow(10.0, 0.05);
+        decision.radians = 0;
+        for (int j = 1; j < 16; ++j)
+        {
+            const double angle = j * detail::pi / 8;
+            const double full = power(body, angle), focus = power(sums, angle);
+            if (full >= dry && focus >= target && full + focus > best)
+            {
+                best = full + focus;
+                decision.radians = std::remainder(angle, 2 * detail::pi);
+            }
+        }
+        return decision;
     }
 
     auto result = evaluate(sums, wasInverted);
