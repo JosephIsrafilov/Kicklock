@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.1.0]
+
+### Added
+- **Smart Auto** is the default for new instances. In Studio / Per-Hit / Full,
+  it compares 16 phase angles below 200 Hz, checking both the first 80 ms of
+  each kick and the Optimize At window. It skips uncertain corrections and
+  returns to neutral 180 ms after the hit unless another decision takes over.
+- **Energy 16** is an alternative for Studio / Per-Hit / Full. Try the new
+  **Per-Hit 70 ms** preset to choose the angle with the strongest weighted
+  kick and bass sum around the target time.
+
+### Fixed
+- Restored the scope view selector in the editor. Switch between Triggered,
+  Free-run, Phase Delta, Separate and Spectrum without leaving the plugin.
+
+### Compatibility
+- Existing 2.0 projects keep their original Per-Hit behaviour. Smart Auto is
+  not enabled on load for sessions saved before 2.1. Manual controls remain
+  available under Manual / Advanced.
+
 ## [2.0.0]
 
 ### Added

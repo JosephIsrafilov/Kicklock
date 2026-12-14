@@ -1,4 +1,4 @@
-name: Build KickLock 2.0.0
+name: Build KickLock 2.1.0
 
 on:
   push:
@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   windows-full:
-    name: Windows 2.0.0 release gates
+    name: Windows 2.1.0 release gates
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -40,7 +40,7 @@ jobs:
           path: KickLock-Windows-VST3.zip
 
   macos-full:
-    name: macOS 2.0.0 release gates
+    name: macOS 2.1.0 release gates
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -108,7 +108,7 @@ jobs:
             KickLock-Mac-AU.zip
 
   linux-full:
-    name: Linux x64 2.0.0 release gates
+    name: Linux x64 2.1.0 release gates
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

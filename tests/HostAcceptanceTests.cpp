@@ -283,7 +283,7 @@ public:
     void runTest() override
     {
         juce::ScopedJuceInitialiser_GUI gui;
-        beginTest ("Built VST3 discovery and 2.0.0 metadata");
+        beginTest ("Built VST3 discovery and 2.1.0 metadata");
         const juce::File bundle (KICKLOCK_HOST_VST3_PATH), module (KICKLOCK_HOST_VST3_MODULE);
         expect (bundle.isDirectory(), bundle.getFullPathName());
         expect (module.existsAsFile() && module.isAChildOf (bundle), module.getFullPathName());
@@ -299,7 +299,7 @@ public:
         const auto description = *found[0];
         expectEquals (description.name, juce::String ("KickLock"));
         expectEquals (description.manufacturerName, juce::String ("OpenSource"));
-        expectEquals (description.version, juce::String ("2.0.0"));
+        expectEquals (description.version, juce::String ("2.1.0"));
         expectEquals (description.pluginFormatName, juce::String ("VST3"));
         expect (! description.isInstrument && description.uniqueId != 0);
         const auto open = [&] () -> std::unique_ptr<juce::AudioPluginInstance>

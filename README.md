@@ -1,4 +1,4 @@
-# KickLock 2.0
+# KickLock 2.1
 
 KickLock aligns the phase of a bass track to a sidechained kick. Place it on
 bass, send the kick to the plugin sidechain, and use the trigger-locked scope
@@ -35,7 +35,7 @@ polarity alone cannot correct a continuously changing phase.
 
 ## Opening v0.4.0 projects
 
-The plugin identity and legacy parameter IDs are unchanged. Version 2.0 loads
+The plugin identity and legacy parameter IDs are unchanged. Version 2.1 loads
 v0.4.0 state, preserves the manual controls and reads the legacy map data.
 Migrated sessions start in **STATIC** with the new post effects off. The old
 Learn-driven playback engine has been replaced, so projects using it may render
