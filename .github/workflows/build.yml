@@ -152,7 +152,9 @@ jobs:
   publish-unsigned-release:
     name: Publish KickLock tag release (unsigned)
     needs: [windows-full, macos-full, linux-full]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release/kicklock-v2.3.0')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -167,6 +169,31 @@ jobs:
       - name: Package and publish unsigned GitHub Release
         run: |
           set -euo pipefail
+          release_target=(--verify-tag)
+
+          tag_commit() {
+            local refs
+            refs="$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")" || return
+            awk -v ref="refs/tags/$TAG" '
+              $2 == ref { direct = $1 }
+              $2 == ref "^{}" { peeled = $1 }
+              END { print peeled != "" ? peeled : direct }
+            ' <<< "$refs"
+          }
+
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$GITHUB_REF" = refs/heads/release/kicklock-v2.3.0
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            TAG=v2.3.0
+            existing_tag="$(tag_commit)"
+            if [[ -z "$existing_tag" ]]; then
+              release_target=(--target "$GITHUB_SHA")
+            elif [[ "$existing_tag" != "$GITHUB_SHA" ]]; then
+              echo "::error::$TAG already identifies a different commit; not publishing."
+              exit 1
+            fi
+          fi
+
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           version="${TAG#v}"
           grep -Fxq "project(KickLock VERSION ${version})" CMakeLists.txt
@@ -197,11 +224,26 @@ jobs:
           ' CHANGELOG.md >> release-notes.md
 
           if gh release view "$TAG" >/dev/null 2>&1; then
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              test "$(tag_commit)" = "$GITHUB_SHA"
+              test "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = false
+            fi
             echo "Release already exists; not replacing it."
             exit 0
           fi
 
-          gh release create "$TAG" release-assets/*.zip --verify-tag \
+          gh release create "$TAG" release-assets/*.zip "${release_target[@]}" \
             --title "KickLock ${TAG} (unsigned)" \
             --notes-file release-notes.md \
             --latest
+
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            for delay in 0 1 2 4; do
+              sleep "$delay"
+              if [[ "$(tag_commit)" == "$GITHUB_SHA" ]]; then
+                exit 0
+              fi
+            done
+            echo "::error::Published tag did not resolve to the tested commit."
+            exit 1
+          fi
