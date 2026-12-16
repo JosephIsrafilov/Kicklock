@@ -427,7 +427,7 @@ private:
         set(p, "v2_duck_amount", 40);
         set(p, "v2_sub_mono_enable", 1);
         KickLockAudioProcessorEditor editor(p);
-        const auto save = [&](const char* filename, int expectedW, int expectedH)
+        const auto save = [&](const char* filename, int expectedW, int expectedH, bool withWaveform = true)
         {
             auto image = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f);
             expectEquals(image.getWidth(), expectedW);
@@ -446,8 +446,9 @@ private:
                 };
                 expect(distinctColours({32, 18, expectedW - 64, 47}) > 40,
                        juce::String(filename) + " renders the header and controls");
-                expect(distinctColours({expectedW / 7, expectedH / 4, expectedW * 5 / 7, expectedH / 4}) > 64,
-                       juce::String(filename) + " renders the scope grid, traces or onboarding card");
+                if (withWaveform)
+                    expect(distinctColours({expectedW / 7, expectedH / 4, expectedW * 5 / 7, expectedH / 4}) > 64,
+                           juce::String(filename) + " renders the scope grid and active traces");
                 expect(distinctColours({32, expectedH - 107, expectedW - 64, 84}) > 40,
                        juce::String(filename) + " renders the lower controls");
             }
@@ -458,6 +459,7 @@ private:
             output.flush();
             expect(file.getSize() > 8000);
             logMessage("Preview: " + file.getFullPathName());
+            return image;
         };
 
         // SIMPLE onboarding state (no kick yet)
@@ -466,7 +468,63 @@ private:
         waiting.windowMs = 115;
         waiting.sidechainPresent = false;
         editor.displayScopeFrame(waiting);
-        save("simple_onboarding_dark.png", 700, 470);
+        const auto onboarding = save("simple_onboarding_dark.png", 700, 470, false);
+
+        // Font rasterizers produce different numbers of blended colours.
+        // Compare with the same empty scope after dismissing the onboarding
+        // overlay, then look for the filled panel and both rows of text.
+        const auto* scope = named<kicklock::ui::v2::ScopeView>(editor, "Trigger-Locked Oscilloscope");
+        expect(scope != nullptr, "SIMPLE has a scope to place the onboarding card");
+        if (scope != nullptr)
+        {
+            using Status = kicklock::ui::v2::ScopeView::PhaseStatus;
+            expect(scope->phaseStatus() == Status::NoSidechain || scope->phaseStatus() == Status::Waiting);
+            const auto plot = editor.getLocalArea(scope, scope->plotBounds().getSmallestIntegerContainer());
+            waiting.bypassed = true;
+            ++waiting.frameSeq;
+            editor.displayScopeFrame(waiting);
+            expect(scope->phaseStatus() == Status::Bypassed);
+            const auto dismissed = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f);
+
+            const auto cx = plot.getCentreX(), cy = plot.getCentreY();
+            const juce::Rectangle<int> panelProbe { cx - 182, cy + 24, 25, 5 };
+            const juce::Rectangle<int> title { cx - 165, cy - 24, 330, 23 };
+            const juce::Rectangle<int> subtitle { cx - 190, cy, 380, 23 };
+            const auto region = panelProbe.getUnion(title).getUnion(subtitle);
+            expect(onboarding.isValid() && dismissed.isValid()
+                   && plot.contains(region) && onboarding.getBounds().contains(region)
+                   && dismissed.getBounds().contains(region), "onboarding probes are inside the rendered plot");
+            if (onboarding.isValid() && dismissed.isValid()
+                && plot.contains(region) && onboarding.getBounds().contains(region)
+                && dismissed.getBounds().contains(region))
+            {
+                const auto addedBrightness = [&](int x, int y)
+                {
+                    return onboarding.getPixelAt(x, y).getBrightness() - dismissed.getPixelAt(x, y).getBrightness();
+                };
+                int paintedPanel = 0;
+                for (int y = panelProbe.getY(); y < panelProbe.getBottom(); ++y)
+                    for (int x = panelProbe.getX(); x < panelProbe.getRight(); ++x)
+                        if (addedBrightness(x, y) > 0.015f)
+                            ++paintedPanel;
+                expectGreaterOrEqual(paintedPanel, 100, "onboarding paints a solid card over the empty scope");
+
+                const auto inkColumns = [&](juce::Rectangle<int> area)
+                {
+                    int ink = 0;
+                    for (int x = area.getX(); x < area.getRight(); ++x)
+                        for (int y = area.getY(); y < area.getBottom(); ++y)
+                            if (addedBrightness(x, y) > 0.18f)
+                            {
+                                ++ink;
+                                break;
+                            }
+                    return ink;
+                };
+                expectGreaterThan(inkColumns(title), 45, "onboarding paints a legible title");
+                expectGreaterThan(inkColumns(subtitle), 80, "onboarding paints the routing or trigger instructions");
+            }
+        }
 
         // SIMPLE active locked state
         editor.displayScopeFrame(previewFrame());
