@@ -1,31 +1,44 @@
-# KickLock 2.0
+# KickLock 2.2
 
 KickLock aligns the phase of a bass track to a sidechained kick. Place it on
-bass, send the kick to the plugin sidechain, and use the trigger-locked scope
-to see where the signals reinforce or cancel each other. Drag **Optimize At**
-to move the analysis window; the **Clash Map** shows the last eight hits.
+bass, send the kick to the plugin sidechain, and watch the trigger-locked scope
+show where the signals reinforce or cancel each other. Drag **Optimize At** to
+move the analysis window; in **PRO** view, the **Clash Map** tracks the last
+eight hits.
+
+## Dual-View Interface
+
+Switch between **SIMPLE** and **PRO** in the header at any time — both views
+control the exact same engine and parameters without changing audio.
+
+- **SIMPLE** (default, `700 × 470`): minimal workflow with the live scope,
+  status pill / onboarding hints, **Peak Guard**, and four large controls
+  (**Threshold** with trigger LED, **Optimize At**, **ReTrigger**, and smart
+  **Duck** — turning it up automatically engages **Low-Only** ducking).
+- **PRO** (`920 × 580`, or `920 × 710` with **Manual / Advanced**): full studio
+  controls, **A/B + Copy**, **Undo/Redo**, **Ghost / Sum / Neg vZoom / Freeze**
+  scope toggles, **Clash Map**, peak telemetry, **Auto Align Once**, and dimming
+  for controls inactive in the current mode.
+
+## Engine Modes
 
 | Control | Modes |
 | --- | --- |
-| Latency | **STUDIO** 96 ms, **SHORT** ~43 ms at 48 kHz, **LIVE** 0 ms |
+| Latency | **STUDIO** 96 ms, **SHORT** ~43 ms at 48 kHz (causal window up to 32 ms), **LIVE** 0 ms (window clamped to 14–30 ms) |
 | Align | **PER-HIT** decides once per detected kick; **FOLLOW** tracks phase while the kick is usable; **STATIC** uses the manual angle or Auto Align Once. |
 | Rotation | **FULL** rotates the full band; **SUB-TAPER** concentrates rotation in the lows; **LIGHT** chooses polarity instead of continuous rotation. |
 
-The optional post-processing controls are **Kick Ducker**, **Sub Mono**,
-**Peak Guard**, and **Clickless Bypass**. Use **Manual / Advanced** for signed
+Post-processing includes an auto-normalized **Kick Ducker** (adapts to kick
+level so duck percentage responds consistently), **Sub Mono**, **Peak Guard**,
+and latency-aligned **Clickless Bypass**. Use **Manual / Advanced** for signed
 delay, polarity, phase filter, crossover, and Bass / Sum / Kick / Delta monitoring.
-For detuned unison or a drifting bass phase, prefer FULL or SUB-TAPER to LIGHT:
-polarity alone cannot correct a continuously changing phase.
+For detuned unison or a drifting bass phase, prefer **FULL** or **SUB-TAPER**
+to **LIGHT**: polarity alone cannot correct a continuously changing phase.
 
-## Opening v0.4.0 projects
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for signal flow, APVTS
+parameters, threading, and state format details.
 
-The plugin identity and legacy parameter IDs are unchanged. Version 2.0 loads
-v0.4.0 state, preserves the manual controls and reads the legacy map data.
-Migrated sessions start in **STATIC** with the new post effects off. The old
-Learn-driven playback engine has been replaced, so projects using it may render
-differently. Bounce tracks in v0.4.0 first if you need the original sound exactly.
-
-## Build and test
+## Build and Test
 
 Requires CMake 3.22+, a C++20 toolchain, Git, and the JUCE platform dependencies.
 Use a Visual Studio developer shell on Windows with Ninja; on Linux run CTest
@@ -38,7 +51,7 @@ ctest --test-dir build-local -C Release --output-on-failure
 ```
 
 The build produces VST3 and Standalone artifacts (plus AU on macOS) under
-`build-local/KickLock_artefacts/Release/`. CTest runs all nine product suites and,
-by default, pluginval at strictness 10 against the VST3 bundle. Use
+`build-local/KickLock_artefacts/Release/`. CTest runs all seven product suites
+plus `pluginval` at strictness 10 against the VST3 bundle. Use
 `-DPLUGINVAL_EXECUTABLE=/path/to/pluginval` for a local binary, or
-`-DKICKLOCK_ENABLE_PLUGINVAL=OFF` for an offline run of the nine product suites.
+`-DKICKLOCK_ENABLE_PLUGINVAL=OFF` for an offline run of the seven product suites.

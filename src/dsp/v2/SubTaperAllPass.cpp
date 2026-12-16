@@ -29,7 +29,9 @@ void SubTaperAllPassFIR::prepare(double sampleRate, int count, double radians, d
     if (maximumLatency > 0)
         latency = std::min(latency, maximumLatency);
     length = detail::fadeLength(rate, 12);
-    target = std::isfinite(radians) ? std::remainder(radians, 2 * detail::pi) : 0;
+    minUpdateSamples = std::max(1, static_cast<int>(std::lround(rate * 0.004)));
+    framesSinceUpdate = minUpdateSamples;
+    target = desiredTarget = std::isfinite(radians) ? std::remainder(radians, 2 * detail::pi) : 0;
     setTaperRange(f1, f2);
 }
 
@@ -39,7 +41,8 @@ void SubTaperAllPassFIR::setTaperRange(double f1, double f2)
     f1 = std::clamp(std::isfinite(f1) ? f1 : 120.0, 0.0, nyquist);
     f2 = std::clamp(std::isfinite(f2) ? f2 : 300.0, f1, nyquist);
     int order = 0;
-    while ((1 << order) < 16 * latency)
+    const int minFftSize = std::max(4096, 4 * latency);
+    while ((1 << order) < minFftSize)
         ++order;
     const juce::dsp::FFT fft(order);
     const int size = fft.getSize();
@@ -82,6 +85,7 @@ void SubTaperAllPassFIR::setTaperRange(double f1, double f2)
     convolution.setBasisWeights(1, weightsFor(target));
     active = 0;
     position = length;
+    framesSinceUpdate = minUpdateSamples;
 }
 
 SubTaperAllPassFIR::Basis SubTaperAllPassFIR::buildBasis(double rate, double f1, double f2, int maximumLatency)
@@ -99,8 +103,10 @@ void SubTaperAllPassFIR::transitionToBasis(Basis& basis) noexcept
         convolution.blendKernels(active, 1 - active,
             static_cast<float>(detail::raisedCosine(static_cast<double>(position) / length)));
     convolution.swapBasis(basis);
+    target = desiredTarget;
     convolution.setBasisWeights(1 - active, weightsFor(target));
     position = 0;
+    framesSinceUpdate = 0;
 }
 
 SubTaperAllPassFIR::Weights SubTaperAllPassFIR::weightsFor(double radians) noexcept
@@ -117,14 +123,13 @@ void SubTaperAllPassFIR::reset() noexcept
     if (position < length)
         active = 1 - active;
     position = length;
+    framesSinceUpdate = minUpdateSamples;
+    desiredTarget = target;
     convolution.reset();
 }
 
-void SubTaperAllPassFIR::setPhase(double radians) noexcept
+void SubTaperAllPassFIR::commitPhase(double radians) noexcept
 {
-    radians = std::isfinite(radians) ? std::remainder(radians, 2 * detail::pi) : 0;
-    if (radians == target)
-        return;
     target = radians;
     const int reserve = 1 - active;
     if (position < length)
@@ -132,14 +137,35 @@ void SubTaperAllPassFIR::setPhase(double radians) noexcept
             static_cast<float>(detail::raisedCosine(static_cast<double>(position) / length)));
     convolution.setBasisWeights(reserve, weightsFor(radians));
     position = 0;
+    framesSinceUpdate = 0;
+}
+
+void SubTaperAllPassFIR::maybeApplyPendingPhase() noexcept
+{
+    if (desiredTarget == target)
+        return;
+    const double delta = std::abs(std::remainder(desiredTarget - target, 2 * detail::pi));
+    // Apply immediately when settled, or throttle sweeps to ~4 ms (>=50% crossfade)
+    // and >=0.004 rad while always converging to the exact resting angle.
+    if (framesSinceUpdate >= minUpdateSamples && (position == length || (position >= length / 2 && delta >= 0.004)))
+        commitPhase(desiredTarget);
+}
+
+void SubTaperAllPassFIR::setPhase(double radians) noexcept
+{
+    desiredTarget = std::isfinite(radians) ? std::remainder(radians, 2 * detail::pi) : 0;
+    maybeApplyPendingPhase();
 }
 
 void SubTaperAllPassFIR::feedSampleOnly(const float* const* input) noexcept
 {
     for (int ch = 0; ch < channels; ++ch)
         convolution.feedSampleOnly(ch, input[ch][0]);
+    if (framesSinceUpdate < minUpdateSamples)
+        ++framesSinceUpdate;
     if (position < length && ++position == length)
         active = 1 - active;
+    maybeApplyPendingPhase();
 }
 
 void SubTaperAllPassFIR::process(const float* const* input, float* const* output, int frames) noexcept
@@ -154,8 +180,11 @@ void SubTaperAllPassFIR::process(const float* const* input, float* const* output
             const float first = convolution.processSample(ch, input[ch][i], position == length ? nullptr : &second, active);
             output[ch][i] = std::lerp(first, second, alpha);
         }
+        if (framesSinceUpdate < minUpdateSamples)
+            ++framesSinceUpdate;
         if (position < length && ++position == length)
             active = 1 - active;
+        maybeApplyPendingPhase();
     }
 }
 

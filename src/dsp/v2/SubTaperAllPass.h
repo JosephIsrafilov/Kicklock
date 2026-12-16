@@ -24,14 +24,19 @@ public:
 private:
     using Weights = ZeroLatencyPartitionedConvolver::BasisWeights;
     static Weights weightsFor(double radians) noexcept;
+    void commitPhase(double radians) noexcept;
+    void maybeApplyPendingPhase() noexcept;
     ZeroLatencyPartitionedConvolver convolution;
     double target = 0;
+    double desiredTarget = 0;
     double rate = 48000;
     int channels = 0;
     int latency = 0;
     int active = 0;
     int position = 0;
     int length = 1;
+    int framesSinceUpdate = 0;
+    int minUpdateSamples = 1;
 };
 
 class LiveSubTaperAllPass

@@ -14,6 +14,12 @@ void PeakMonitorAndGuard::prepare(double rate) noexcept
     beginWindow();
 }
 void PeakMonitorAndGuard::beginWindow() noexcept { prePeak = postPeak = 0; }
+void PeakMonitorAndGuard::decayWindow(double elapsedSeconds) noexcept
+{
+    const float factor = static_cast<float>(std::exp(-std::max(0.0, elapsedSeconds) / 0.35));
+    prePeak *= factor;
+    postPeak *= factor;
+}
 float PeakMonitorAndGuard::sumPeakDb() const noexcept { return peakDb(postPeak); }
 float PeakMonitorAndGuard::peakDeltaDb() const noexcept { return peakDb(postPeak) - peakDb(prePeak); }
 void PeakMonitorAndGuard::process(float* bass, const float* dry, int channels, float kick, bool enabled) noexcept

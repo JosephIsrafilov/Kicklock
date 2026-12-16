@@ -10,6 +10,8 @@ namespace kicklock::v2
 class AnalyticPhaseEstimator
 {
 public:
+    static constexpr int kFftSize = 512;
+
     struct LowPass
     {
         void prepare(double rate) noexcept;
@@ -35,9 +37,9 @@ public:
     };
 
     void prepare(double rate);
-    int getTransformSize() const noexcept { return static_cast<int>(work.size()); }
-    // Chronological, already filtered samples. The Hann window selects
-    // [first, first + count) within these samples.
+    // Full-rate history window size (kFftSize * decimFactor).
+    int getTransformSize() const noexcept { return historySize; }
+    // Chronological, already low-passed (200 Hz) full-rate samples.
     Result lookahead(std::span<const double> kick, std::span<const double> bass,
                      int first, int count, int hannOffset, int hannWidth,
                      bool wasInverted, Accumulator& sums) noexcept;
@@ -46,8 +48,12 @@ public:
 private:
     using Complex = std::complex<double>;
     void transform(bool inverse) noexcept;
-    std::vector<Complex> work, roots;
-    std::vector<int> reversed;
+    std::array<Complex, kFftSize> work {};
+    std::array<Complex, kFftSize / 2> roots {};
+    std::array<int, kFftSize> reversed {};
     double rate = 48000;
+    double effectiveRate = 6000;
+    int decimFactor = 8;
+    int historySize = 4096;
 };
 }

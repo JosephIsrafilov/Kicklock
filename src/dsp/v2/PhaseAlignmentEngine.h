@@ -47,10 +47,10 @@ public:
         std::int64_t lastDecidedOnset = -1;
     };
 
-    static constexpr double liveBodyStartMs = 5;
+    static constexpr double liveBodyStartMs = 3.5;
     static constexpr double liveBodyEndMs = 23;
-    static constexpr double liveBodyRampMs = 4;
-    static constexpr double liveFadeMs = 9;
+    static constexpr double liveBodyRampMs = 3.5;
+    static constexpr double liveFadeMs = 8.0;
     void prepare(double sampleRate, int channels, LatencyMode mode, double taperHz = 120);
     void setBassAdvance(double count) noexcept { bassAdvance = count; }
     double getBassAdvance() const noexcept { return renderedAdvance; }

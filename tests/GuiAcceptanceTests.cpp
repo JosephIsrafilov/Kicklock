@@ -26,7 +26,6 @@ bool click(juce::Component& root, const char* name, bool toggles = false)
 {
     if (auto* button = named<juce::Button>(root, name))
     {
-        // Synchronous equivalent of JUCE's button click in a peerless test.
         if (toggles) button->setToggleState(!button->getToggleState(), juce::sendNotificationSync);
         else if (button->onClick) button->onClick();
         return true;
@@ -41,10 +40,21 @@ void set(KickLockAudioProcessor& p, const char* id, float value)
 }
 float get(KickLockAudioProcessor& p, const char* id) { return p.apvts.getRawParameterValue(id)->load(); }
 
+std::vector<float> snapshotParams(KickLockAudioProcessor& p)
+{
+    std::vector<float> values;
+    for (auto* base : p.getParameters())
+        if (auto* param = dynamic_cast<juce::RangedAudioParameter*>(base))
+            values.push_back(param->getValue());
+    return values;
+}
+
 kicklock::v2::ScopeFrame previewFrame()
 {
     kicklock::v2::ScopeFrame f {};
     f.frameSeq = 10000;
+    f.triggerSeq = 12;
+    f.validSamples = kicklock::v2::kScopeSamples;
     f.triggerLocked = f.sidechainPresent = true;
     f.windowMs = 115;
     f.coherence = 0.84f;
@@ -59,13 +69,13 @@ kicklock::v2::ScopeFrame previewFrame()
         const double source = kTwoPi * (49 * t + 27 * t * t);
         const double envelope = (t < 0 ? 0.48 + 21 * t : 0.55 * std::exp(-t * 9) + 0.13);
         const double duck = t < 0 ? 1 : 1 - 0.58 * (1 - std::exp(-t * 500)) * std::exp(-t * 26);
-        f.kick[i] = float(kick);
-        f.bassPre[i] = float(envelope * (std::sin(source - 0.91) + 0.17 * std::sin(2 * source)));
-        f.bassPost[i] = float(duck * envelope * (std::sin(source + 0.43) + 0.14 * std::sin(2 * source)));
-        f.sum[i] = f.kick[i] + f.bassPost[i];
-        f.duckGain[i] = float(duck);
-        peak = std::max(peak, std::abs(f.sum[i]));
-        dryPeak = std::max(dryPeak, std::abs(f.bassPre[i] + f.kick[i]));
+        f.kick[size_t(i)] = float(kick);
+        f.bassPre[size_t(i)] = float(envelope * (std::sin(source - 0.91) + 0.17 * std::sin(2 * source)));
+        f.bassPost[size_t(i)] = float(duck * envelope * (std::sin(source + 0.43) + 0.14 * std::sin(2 * source)));
+        f.sum[size_t(i)] = f.kick[size_t(i)] + f.bassPost[size_t(i)];
+        f.duckGain[size_t(i)] = float(duck);
+        peak = std::max(peak, std::abs(f.sum[size_t(i)]));
+        dryPeak = std::max(dryPeak, std::abs(f.bassPre[size_t(i)] + f.kick[size_t(i)]));
     }
     f.sumPeakDb = juce::Decibels::gainToDecibels(peak);
     f.peakDeltaDb = f.sumPeakDb - juce::Decibels::gainToDecibels(dryPeak);
@@ -84,31 +94,41 @@ public:
     void runTest() override
     {
         const juce::ScopedJuceInitialiser_GUI js;
-        lifecycle();
+        lifecycleAndViews();
         controls();
         valueFormattingAndLayout();
         liveScope();
         screenshots();
     }
 private:
-    void lifecycle()
+    void lifecycleAndViews()
     {
-        beginTest("Repeated open/close, six scales, advanced panel, and theme persistence");
+        beginTest("Default SIMPLE view, PRO toggle invariance, six scales, and state persistence");
         KickLockAudioProcessor p;
         p.prepareToPlay(48000, 256);
+        expect(!p.getProView(), "Fresh instance opens in SIMPLE mode");
+
         for (int pass = 0; pass < 3; ++pass)
         {
             std::unique_ptr<juce::AudioProcessorEditor> editor(p.createEditor());
             juce::Component::SafePointer<juce::Component> scope = named(*editor, "Trigger-Locked Oscilloscope");
-            expect(scope != nullptr && named(*editor, "Correction Mode") == nullptr);
             auto* scale = named<juce::ComboBox>(*editor, "UI Scale");
             auto* advanced = named(*editor, "Manual / Advanced Panel");
-            expect(scale != nullptr && advanced != nullptr);
-            if (!scale || !advanced) return;
+            expect(scope != nullptr && scale != nullptr && advanced != nullptr);
+            if (!scope || !scale || !advanced) return;
+
+            const auto paramsBefore = snapshotParams(p);
             const float factors[] {0.8f, 0.9f, 1.f, 1.25f, 1.5f, 1.75f};
             for (int i = 0; i < 6; ++i)
             {
                 scale->setSelectedId(i + 1, juce::sendNotificationSync);
+                if (pass == 0)
+                {
+                    expect(click(*editor, "SIMPLE"));
+                    expectEquals(editor->getWidth(), juce::roundToInt(700 * factors[i]));
+                    expectEquals(editor->getHeight(), juce::roundToInt(470 * factors[i]));
+                }
+                expect(click(*editor, "PRO"));
                 expectEquals(editor->getWidth(), juce::roundToInt(920 * factors[i]));
                 expectEquals(editor->getHeight(), juce::roundToInt(580 * factors[i]));
                 expect(click(*editor, "Manual / Advanced", true));
@@ -120,12 +140,31 @@ private:
                     expect(advanced->getLocalBounds().contains(child->getBounds()));
                 expect(click(*editor, "Manual / Advanced", true));
                 expect(!advanced->isVisible());
+                expect(click(*editor, "SIMPLE"));
             }
+            expect(snapshotParams(p) == paramsBefore, "Switching SIMPLE <-> PRO never changes any APVTS parameter");
             expect(click(*editor, "Dark"));
             expectEquals(int(p.getLightTheme()), (pass + 1) % 2);
             editor.reset();
             expect(scope == nullptr, "No child survives editor destruction");
         }
+
+        // Smart Duck knob in SIMPLE auto-enables Low-Only when turned up from Off.
+        {
+            set(p, "v2_duck_mode", 0);
+            set(p, "v2_duck_amount", 0);
+            p.setProView(false);
+            KickLockAudioProcessorEditor editor(p);
+            auto* duck = named<juce::Slider>(editor, "Duck Amount");
+            expect(duck != nullptr);
+            if (duck != nullptr)
+            {
+                duck->setValue(35.0, juce::sendNotificationSync);
+                expectEquals(get(p, "v2_duck_mode"), 2.f, "SIMPLE Duck knob auto-engages Low-Only from Off");
+            }
+        }
+
+        p.setProView(true);
         p.setNegativeVZoom(true);
         p.setShowGhost(false);
         p.setShowSum(true);
@@ -133,14 +172,15 @@ private:
         p.getStateInformation(state);
         KickLockAudioProcessor restored;
         restored.setStateInformation(state.getData(), int(state.getSize()));
-        expect(restored.getLightTheme() && restored.getUiScale() == 1.75f
+        expect(restored.getProView() && restored.getLightTheme() && std::abs(restored.getUiScale() - 1.75f) < 1.0e-5f
             && restored.getNegativeVZoom() && !restored.getShowGhost() && restored.getShowSum());
     }
 
     void controls()
     {
-        beginTest("APVTS segments, presets, compare and copy, marker gestures, undo/redo, bypass");
+        beginTest("PRO APVTS segments, presets, compare and copy, marker gestures, undo/redo, bypass");
         KickLockAudioProcessor p;
+        p.setProView(true);
         p.prepareToPlay(48000, 256);
         std::unique_ptr<juce::AudioProcessorEditor> editor(p.createEditor());
         auto* factory = named<juce::ComboBox>(*editor, "Factory Preset");
@@ -195,8 +235,9 @@ private:
 
     void valueFormattingAndLayout()
     {
-        beginTest("M4.1: value units, scale labels and aligned main dials");
+        beginTest("Value units, scale labels, aligned main dials, and dimming");
         KickLockAudioProcessor p;
+        p.setProView(true);
         KickLockAudioProcessorEditor editor(p);
         auto* scale = named<juce::ComboBox>(editor, "UI Scale");
         expect(scale != nullptr);
@@ -209,8 +250,7 @@ private:
             {
                 const auto width = juce::GlyphArrangement::getStringWidthInt(layout.getFont(), scale->getItemText(i));
                 expect(layout.getBorderSize().subtractedFrom(layout.getLocalBounds()).getWidth() >= width + 4,
-                       "Scale item fits without truncation: " + scale->getItemText(i) + " (text " + juce::String(width)
-                       + " px, available " + juce::String(layout.getBorderSize().subtractedFrom(layout.getLocalBounds()).getWidth()) + " px)");
+                       "Scale item fits without truncation: " + scale->getItemText(i));
             }
         }
         const auto* threshold = named(editor, "Threshold Control");
@@ -237,12 +277,22 @@ private:
         checkValue("Duck Crossover", 139.999995, "140 Hz");
         auto* phase = named<juce::Slider>(editor, "Manual Phase");
         expect(phase != nullptr && phase->getTextFromValue(64).endsWithChar(0x00b0));
+
+        // Verify inactive controls dim when disabled in PRO mode.
+        expect(named(editor, "Filter Freq Control")->getAlpha() < 0.6f);
+        expect(named(editor, "Sub-Taper Freq Control")->getAlpha() < 0.6f);
+        set(p, "v2_rotation_mode", 1);
+        set(p, "allpass_enable", 1);
+        editor.updateTelemetry(1.0);
+        expect(named(editor, "Filter Freq Control")->getAlpha() > 0.9f);
+        expect(named(editor, "Sub-Taper Freq Control")->getAlpha() > 0.9f);
     }
 
     void liveScope()
     {
-        beginTest("VBlank throttle, live processor TripleBuffer, and Freeze");
+        beginTest("VBlank throttle, 60 Hz TripleBuffer, progressive frame, and Freeze");
         KickLockAudioProcessor p;
+        p.setProView(true);
         p.setRateAndBufferSizeDetails(48000, 256);
         p.prepareToPlay(48000, 256);
         KickLockAudioProcessorEditor editor(p);
@@ -282,14 +332,29 @@ private:
         render(240 * 256);
         expect(editor.updateTelemetry(3.0));
         expect(scope->displayedSequence() > beforeFreeze);
+        auto partial = previewFrame();
+        partial.frameSeq = 20000;
+        partial.validSamples = 180;
+        editor.displayScopeFrame(partial);
+        expect(editor.createComponentSnapshot(editor.getLocalBounds()).isValid());
+        int publishedIn100ms = 0;
+        for (int b = 0; b < 19; ++b)
+        {
+            audio.clear();
+            p.processBlock(audio, midi);
+            kicklock::v2::ScopeFrame f {};
+            if (p.readScopeFrame(f))
+                ++publishedIn100ms;
+        }
+        expectGreaterOrEqual(publishedIn100ms, 4, "Scope publishes at ~60 Hz instead of ~8.7 Hz");
         p.releaseResources();
     }
 
     void screenshots()
     {
-        beginTest("Three reproducible native JUCE component snapshots");
+        beginTest("Reproducible native JUCE snapshots for SIMPLE and PRO views");
         const auto requested = juce::SystemStats::getEnvironmentVariable("KICKLOCK_UI_PREVIEW_DIR", {});
-        if (requested.isEmpty()) return; // CTest sets the destination; ordinary unit-test runs need not write files.
+        if (requested.isEmpty()) return;
         const juce::File dir(requested);
         expect(dir.createDirectory().wasOk());
         KickLockAudioProcessor p;
@@ -297,31 +362,44 @@ private:
         p.setShowSum(true);
         p.setNegativeVZoom(true);
         set(p, "v2_duck_mode", 2);
-        set(p, "v2_duck_amount", 58);
+        set(p, "v2_duck_amount", 40);
         set(p, "v2_sub_mono_enable", 1);
         KickLockAudioProcessorEditor editor(p);
-        const auto frame = previewFrame();
-        editor.displayScopeFrame(frame);
-        const auto save = [&](const char* filename, int height)
+        const auto save = [&](const char* filename, int expectedW, int expectedH)
         {
             auto image = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f);
-            expectEquals(image.getWidth(), 920);
-            expectEquals(image.getHeight(), height);
+            expectEquals(image.getWidth(), expectedW);
+            expectEquals(image.getHeight(), expectedH);
             expect(image.getPixelAt(58, 82) != image.getPixelAt(90, 225), "Snapshot is not blank");
             const auto file = dir.getChildFile(filename);
             juce::FileOutputStream output(file);
             expect(output.openedOk() && output.setPosition(0) && output.truncate().wasOk());
             expect(juce::PNGImageFormat().writeImageToStream(image, output));
             output.flush();
-            expect(file.getSize() > 10000);
+            expect(file.getSize() > 8000);
             logMessage("Preview: " + file.getFullPathName());
         };
-        save("m4-dark-default.png", 580);
+
+        // SIMPLE onboarding state (no kick yet)
+        kicklock::v2::ScopeFrame waiting {};
+        waiting.frameSeq = 1;
+        waiting.windowMs = 115;
+        waiting.sidechainPresent = false;
+        editor.displayScopeFrame(waiting);
+        save("simple_onboarding_dark.png", 700, 470);
+
+        // SIMPLE active locked state
+        editor.displayScopeFrame(previewFrame());
+        save("simple_dark.png", 700, 470);
         expect(click(editor, "Dark"));
-        save("m4-light-default.png", 580);
+        save("simple_light.png", 700, 470);
         expect(click(editor, "Dark"));
+
+        // PRO views
+        expect(click(editor, "PRO"));
+        save("pro_dark.png", 920, 580);
         expect(click(editor, "Manual / Advanced", true));
-        save("m4-dark-advanced.png", 710);
+        save("pro_advanced_dark.png", 920, 710);
     }
 };
 

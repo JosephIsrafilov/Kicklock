@@ -1,8 +1,9 @@
-name: Build KickLock 2.0.0
+name: Build KickLock 2.2.0
 
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -13,7 +14,7 @@ concurrency:
 
 jobs:
   windows-full:
-    name: Windows 2.0.0 release gates
+    name: Windows 2.2.0 release gates
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -56,7 +57,7 @@ jobs:
           path: KickLock-Windows-VST3.zip
 
   macos-full:
-    name: macOS 2.0.0 release gates
+    name: macOS 2.2.0 release gates
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -124,7 +125,7 @@ jobs:
             KickLock-Mac-AU.zip
 
   linux-full:
-    name: Linux x64 2.0.0 release gates
+    name: Linux x64 2.2.0 release gates
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -147,3 +148,52 @@ jobs:
           name: KickLock-Linux
           path: KickLock-Linux-x64-VST3.zip
           if-no-files-found: error
+
+  publish-unsigned-release:
+    name: Publish KickLock tag release (unsigned)
+    needs: [windows-full, macos-full, linux-full]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: ci-artifacts
+      - name: Package and publish unsigned GitHub Release
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          mkdir -p release-assets
+          cp ci-artifacts/KickLock-Windows/KickLock-Windows-VST3.zip "release-assets/KickLock-${TAG}-windows-x64-vst3.zip"
+          cp ci-artifacts/KickLock-Mac/KickLock-Mac-VST3.zip "release-assets/KickLock-${TAG}-macos-universal-vst3.zip"
+          cp ci-artifacts/KickLock-Mac/KickLock-Mac-AU.zip "release-assets/KickLock-${TAG}-macos-universal-au.zip"
+          cp ci-artifacts/KickLock-Linux/KickLock-Linux-x64-VST3.zip "release-assets/KickLock-${TAG}-linux-x64-vst3.zip"
+          for file in release-assets/*.zip; do
+            test -s "$file"
+            unzip -tq "$file"
+          done
+
+          cat > release-notes.md <<EOF
+          **Unsigned release.** The Windows VST3 is not Authenticode-signed. The macOS VST3 and AU do not have a Developer ID signature or Apple notarization.
+
+          **macOS:** Choose **AU** for Logic Pro or GarageBand, or **VST3** for REAPER, Live and Cubase. Both packages support Apple Silicon and Intel. Windows and Linux packages are x64 VST3.
+
+          The [release checks](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) passed on Windows, Linux and macOS, including CTest, pluginval strictness 10 and macOS AU validation.
+
+          EOF
+
+          awk -v ver="$version" '
+            index($0, "## [" ver "]") == 1 { in_section=1 }
+            in_section && /^## \[/ && index($0, "## [" ver "]") != 1 { exit }
+            in_section { print }
+          ' CHANGELOG.md >> release-notes.md
+
+          gh release create "$TAG" release-assets/*.zip --verify-tag \
+            --title "KickLock ${TAG} (unsigned)" \
+            --notes-file release-notes.md \
+            --latest

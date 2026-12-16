@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 
 echo ===========================================
-echo   KickLock 0.4.0 Test Runner
+echo   KickLock 2 Test Runner
 echo ===========================================
 echo.
 
@@ -43,8 +43,8 @@ if %errorlevel% neq 0 (
 )
 
 echo.
-echo [2/3] Building approved tests...
-!CMAKE_PATH! --build build-tests --config Release --target KickLockFastTests KickLockHostAcceptanceTests KickLockGuiAcceptanceTests KickLockMalformedStateTests
+echo [2/3] Building KickLock 2 tests...
+!CMAKE_PATH! --build build-tests --config Release --parallel
 
 if %errorlevel% neq 0 (
     echo.
@@ -54,11 +54,9 @@ if %errorlevel% neq 0 (
 )
 
 echo.
-echo [3/3] Running approved tests...
-cd build-tests
-!CTEST_PATH! -C Release -R "^KickLock(Fast^|HostAcceptance^|GuiAcceptance^|MalformedState)Tests$" --output-on-failure
+echo [3/3] Running all CTest suites...
+!CTEST_PATH! --test-dir build-tests -C Release --output-on-failure --no-tests=error
 set TEST_RESULT=%errorlevel%
-cd ..
 
 if !TEST_RESULT! neq 0 (
     echo.

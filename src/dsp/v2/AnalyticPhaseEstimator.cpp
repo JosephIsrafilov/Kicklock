@@ -61,30 +61,29 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::evaluate(const Accumulato
 
 void AnalyticPhaseEstimator::prepare(double sampleRate)
 {
-    rate = sampleRate;
-    int size = 4096;
-    while (size < std::ceil(rate * (4096.0 / 48000)))
-        size *= 2;
-    work.resize(size);
-    roots.resize(size / 2);
-    reversed.resize(size);
-    for (int i = 0; i < size; ++i)
-        reversed[i] = i == 0 ? 0 : (reversed[i / 2] >> 1) | ((i & 1) * (size / 2));
-    for (int i = 0; i < size / 2; ++i)
-        roots[i] = std::polar(1.0, -2 * detail::pi * i / size);
+    rate = std::isfinite(sampleRate) && sampleRate > 80 ? sampleRate : 48000;
+    // Inputs are already 4th-order Butterworth low-passed at 200 Hz (<-90 dB at 3 kHz),
+    // so decimating to ~6 kHz keeps exact low-end phase while shrinking FFT cost ~30x.
+    decimFactor = std::max(1, static_cast<int>(std::floor(rate / 6000.0)));
+    effectiveRate = rate / decimFactor;
+    historySize = kFftSize * decimFactor;
+
+    for (int i = 0; i < kFftSize; ++i)
+        reversed[i] = i == 0 ? 0 : (reversed[i / 2] >> 1) | ((i & 1) * (kFftSize / 2));
+    for (int i = 0; i < kFftSize / 2; ++i)
+        roots[i] = std::polar(1.0, -2 * detail::pi * i / kFftSize);
 }
 
 void AnalyticPhaseEstimator::transform(bool inverse) noexcept
 {
-    const int size = getTransformSize();
-    for (int i = 0; i < size; ++i)
+    for (int i = 0; i < kFftSize; ++i)
         if (reversed[i] > i)
             std::swap(work[i], work[reversed[i]]);
-    for (int width = 2; width <= size; width *= 2)
-        for (int start = 0; start < size; start += width)
+    for (int width = 2; width <= kFftSize; width *= 2)
+        for (int start = 0; start < kFftSize; start += width)
             for (int i = 0; i < width / 2; ++i)
             {
-                const auto root = roots[i * (size / width)];
+                const auto root = roots[i * (kFftSize / width)];
                 const auto even = work[start + i];
                 const auto odd = work[start + i + width / 2] * (inverse ? std::conj(root) : root);
                 work[start + i] = even + odd;
@@ -92,7 +91,7 @@ void AnalyticPhaseEstimator::transform(bool inverse) noexcept
             }
     if (inverse)
         for (auto& value : work)
-            value /= size;
+            value *= (1.0 / kFftSize);
 }
 
 AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const double> kick,
@@ -100,38 +99,57 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const
     bool wasInverted, Accumulator& sums) noexcept
 {
     sums = {};
-    const int size = getTransformSize();
-    if (count < 2 || hannWidth < 2 || hannOffset < 0 || hannOffset > hannWidth - count || first < 0 || first > size - count
-        || static_cast<int>(kick.size()) != size || static_cast<int>(bass.size()) != size)
+    if (count < 2 || hannWidth < 2 || hannOffset < 0 || hannOffset > hannWidth - count
+        || first < 0 || first > historySize - count
+        || static_cast<int>(kick.size()) != historySize || static_cast<int>(bass.size()) != historySize)
         return {};
-    const auto weight = [hannOffset, hannWidth](int i)
+
+    const auto weight = [hannOffset, hannWidth](int i) noexcept
     {
         return detail::raisedCosine(2.0 * (i + hannOffset) / (hannWidth - 1));
     };
-    std::copy(bass.begin(), bass.end(), work.begin());
+
+    // Align decimation phase to the exact end of the requested analysis window.
+    const int phaseOffset = (first + count - 1) % decimFactor;
+    for (int d = 0; d < kFftSize; ++d)
+        work[d] = bass[d * decimFactor + phaseOffset];
+
     transform(false);
-    for (int bin = 1; bin < size / 2; ++bin)
+    for (int bin = 1; bin < kFftSize / 2; ++bin)
     {
         work[bin] *= 2;
-        work[size - bin] = {};
+        work[kFftSize - bin] = {};
     }
     transform(true);
-    for (int i = 0; i < count; ++i)
+
+    const int windowEnd = first + count;
+    for (int d = 0; d < kFftSize; ++d)
     {
-        const double w = weight(i);
-        sums.add(kick[first + i], bass[first + i], work[first + i].imag(), w);
+        const int fullIdx = d * decimFactor + phaseOffset;
+        if (fullIdx < first || fullIdx >= windowEnd)
+            continue;
+        const double w = weight(fullIdx - first);
+        sums.add(kick[fullIdx], bass[fullIdx], work[d].imag(), w);
     }
 
     auto result = evaluate(sums, wasInverted);
     if (!result.valid)
         return result;
-    std::fill(work.begin(), work.end(), Complex {});
-    for (int i = 0; i < count; ++i)
-        work[i] = bass[first + i] * weight(i);
+
+    work.fill(Complex {});
+    int outIdx = 0;
+    for (int d = 0; d < kFftSize && outIdx < kFftSize; ++d)
+    {
+        const int fullIdx = d * decimFactor + phaseOffset;
+        if (fullIdx < first || fullIdx >= windowEnd)
+            continue;
+        work[outIdx++] = bass[fullIdx] * weight(fullIdx - first);
+    }
     transform(false);
-    const auto energy = [&](int bin) { return std::norm(work[bin]); };
-    const int low = std::max(1, static_cast<int>(std::floor(35 * size / rate)));
-    const int high = std::min(size / 2 - 1, static_cast<int>(std::ceil(120 * size / rate)));
+
+    const auto energy = [&](int bin) noexcept { return std::norm(work[bin]); };
+    const int low = std::max(1, static_cast<int>(std::floor(35.0 * kFftSize / effectiveRate)));
+    const int high = std::min(kFftSize / 2 - 2, static_cast<int>(std::ceil(120.0 * kFftSize / effectiveRate)));
     int peak = low;
     for (int bin = low + 1; bin <= high; ++bin)
         if (energy(bin) > energy(peak))
@@ -143,7 +161,7 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const
         const double right = std::log(energy(peak + 1) + 1e-20);
         const double curvature = left - 2 * center + right;
         const double offset = curvature < -1e-12 ? std::clamp(0.5 * (left - right) / curvature, -0.5, 0.5) : 0;
-        result.dominantHz = std::clamp((peak + offset) * rate / size, 35.0, 120.0);
+        result.dominantHz = std::clamp((peak + offset) * effectiveRate / kFftSize, 35.0, 120.0);
     }
     return result;
 }

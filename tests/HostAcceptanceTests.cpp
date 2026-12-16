@@ -101,7 +101,9 @@ double settledMedianDistance (const std::vector<float>& a, const std::vector<flo
                              : distances[distances.size() / 2];
 }
 
-bool installComponentState (juce::AudioPluginInstance& instance, bool legacy, int latency)
+bool installComponentState (juce::AudioPluginInstance& instance, int latency, int alignMode = 0,
+                            float delayMs = 0.0f, float polarity = 0.0f, float duckMode = 1.0f,
+                            float duckAmount = 65.0f, float retriggerMs = 80.0f)
 {
     juce::MemoryBlock state, componentState;
     instance.getStateInformation (state);
@@ -113,12 +115,6 @@ bool installComponentState (juce::AudioPluginInstance& instance, bool legacy, in
     if (xml == nullptr)
         return false;
     auto tree = juce::ValueTree::fromXml (*xml);
-    if (legacy)
-    {
-        tree = juce::ValueTree (tree.getType());
-        tree.appendChild (juce::ValueTree ("KLNoteMap"), nullptr);
-        tree.appendChild (juce::ValueTree ("KLDynamicStateMap"), nullptr);
-    }
     const auto set = [&] (const char* id, float value)
     {
         for (auto child : tree)
@@ -129,19 +125,13 @@ bool installComponentState (juce::AudioPluginInstance& instance, bool legacy, in
             }
         tree.appendChild (juce::ValueTree ("PARAM", { { "id", id }, { "value", value } }), nullptr);
     };
-    if (legacy)
-    {
-        set ("delayMs", -4.0f);
-        set ("polarityInvert", 1.0f);
-    }
-    else
-    {
-        set ("v2_align_mode", 0);
-        set ("v2_latency_mode", (float) latency);
-        set ("v2_duck_mode", 1);
-        set ("v2_duck_amount", 65);
-        set ("v2_retrigger_ms", 80);
-    }
+    set ("v2_align_mode", (float) alignMode);
+    set ("v2_latency_mode", (float) latency);
+    set ("v2_duck_mode", duckMode);
+    set ("v2_duck_amount", duckAmount);
+    set ("v2_retrigger_ms", retriggerMs);
+    set ("delay_ms", delayMs);
+    set ("polarity_invert", polarity);
     juce::MemoryBlock encoded, hostEncoded;
     juce::AudioProcessor::copyXmlToBinary (*tree.createXml(), encoded);
     component->deleteAllTextElements();
@@ -283,7 +273,7 @@ public:
     void runTest() override
     {
         juce::ScopedJuceInitialiser_GUI gui;
-        beginTest ("Built VST3 discovery and 2.0.0 metadata");
+        beginTest ("Built VST3 discovery and 2.2.0 metadata");
         const juce::File bundle (KICKLOCK_HOST_VST3_PATH), module (KICKLOCK_HOST_VST3_MODULE);
         expect (bundle.isDirectory(), bundle.getFullPathName());
         expect (module.existsAsFile() && module.isAChildOf (bundle), module.getFullPathName());
@@ -299,7 +289,7 @@ public:
         const auto description = *found[0];
         expectEquals (description.name, juce::String ("KickLock"));
         expectEquals (description.manufacturerName, juce::String ("OpenSource"));
-        expectEquals (description.version, juce::String ("2.0.0"));
+        expectEquals (description.version, juce::String ("2.2.0"));
         expectEquals (description.pluginFormatName, juce::String ("VST3"));
         expect (! description.isInstrument && description.uniqueId != 0);
         const auto open = [&] () -> std::unique_ptr<juce::AudioPluginInstance>
@@ -321,7 +311,7 @@ public:
 
         beginTest ("Real sidechain changes audio; silent and unrouted inputs do not");
         const auto fixture = makeHostedSidechainFixture (48000);
-        expect (installComponentState (*instance, false, 0));
+        expect (installComponentState (*instance, 0));
         TestPlayHead play (48000.0, 120.0);
         const auto withKick = process (*instance, fixture, 256, HostedKickRoute::Sidechain, &play);
         const auto silent = process (*instance, fixture, 256, HostedKickRoute::Silent);
@@ -336,7 +326,7 @@ public:
             for (const auto block : kBlocks)
                 for (int mode : { 0, 1, 2 })
                 {
-                    expect (installComponentState (*instance, false, mode));
+                    expect (installComponentState (*instance, mode));
                     const auto audio = process (*instance, makeHostedSidechainFixture (rate), block, HostedKickRoute::Sidechain);
                     const auto expected = mode == 0 ? (int) std::lround (rate * 0.096)
                         : mode == 1 ? (rate <= 48000 ? 2048 : 4096) : 0;
@@ -348,7 +338,7 @@ public:
                 }
 
         beginTest ("Hosted v2 state survives destroy/recreate; truncated state is ignored");
-        expect (installComponentState (*instance, false, 0));
+        expect (installComponentState (*instance, 0));
         juce::MemoryBlock saved;
         instance->getStateInformation (saved);
         expectGreaterThan ((int) saved.getSize(), 8);
@@ -362,15 +352,23 @@ public:
         expect (process (*instance, fixture, 256, HostedKickRoute::Sidechain) == withKick,
                 "malformed binary must not change the current state");
 
-        beginTest ("Hosted legacy aliases migrate without activating obsolete State routing");
-        expect (installComponentState (*instance, true, 0));
-        const auto migrated = process (*instance, fixture, 256, HostedKickRoute::Sidechain);
+        beginTest ("Hosted v2 static manual delay and polarity match expected output");
+        expect (installComponentState (*instance, 0, 2, -4.0f, 1.0f, 0.0f, 0.0f, 120.0f));
+        const auto staticManual = process (*instance, fixture, 256, HostedKickRoute::Sidechain);
         expectEquals (instance->getLatencySamples(), 4608);
-        expect (AudioMetrics::allFinite (migrated));
-        expect (migrated == process (*instance, fixture, 256, HostedKickRoute::Silent));
+        expect (AudioMetrics::allFinite (staticManual));
+        expect (staticManual == process (*instance, fixture, 256, HostedKickRoute::Silent));
         // A signed -4 ms delay and polarity inversion on the settled 50 Hz bass.
         const int probe = 3500;
-        expectWithinAbsoluteError (migrated[(size_t) probe + 4608], -fixture.bass[(size_t) probe + 192], 0.005f);
+        expectWithinAbsoluteError (staticManual[(size_t) probe + 4608], -fixture.bass[(size_t) probe + 192], 0.005f);
+
+        beginTest ("Hosted factory preset selection stays consistent");
+        expectEquals (instance->getNumPrograms(), 6);
+        instance->setCurrentProgram (4);
+        expectEquals (instance->getCurrentProgram(), 4);
+        const auto livePresetAudio = process (*instance, fixture, 256, HostedKickRoute::Silent);
+        expectEquals (instance->getLatencySamples(), 0);
+        expect (AudioMetrics::allFinite (livePresetAudio));
 
         beginTest ("100 hosted instance lifecycles");
         auto shortFixture = fixture;

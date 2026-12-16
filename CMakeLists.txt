@@ -7,7 +7,7 @@ if(MSVC AND NOT DEFINED CMAKE_GENERATOR_TOOLSET)
     set(CMAKE_GENERATOR_TOOLSET "host=x64")
 endif()
 
-project(KickLock VERSION 2.0.0)
+project(KickLock VERSION 2.2.0)
 
 # Only meaningful for Visual Studio generators; setting it under Makefiles/
 # Ninja (Linux CI) makes every sub-configure — including JUCE's FetchContent
@@ -60,17 +60,10 @@ target_sources(KickLock
         src/dsp/v2/FactoryPresets.cpp
         src/dsp/v2/ProcessorChain.cpp
         src/PluginProcessor.cpp
-        src/PluginProcessorV2.cpp
         src/PluginEditor.cpp
         src/ui/v2/KickLockV2LookAndFeel.cpp
         src/ui/v2/ScopeView.cpp
         src/ui/v2/TelemetryStrip.cpp
-        src/ui/DynamicWorkspace.cpp
-        src/ui/DynamicStateInspector.cpp
-        src/ui/DynamicFocusStatus.cpp
-        src/ui/DynamicRecentUnknownsPanel.cpp
-        src/ui/Oscilloscope.cpp
-        src/ui/SpectrumAnalyzer.cpp
 )
 
 juce_generate_juce_header(KickLock)
@@ -97,8 +90,7 @@ add_subdirectory(tests/v2)
 
 if(MSVC)
     foreach(target IN ITEMS KickLock KickLock_VST3 KickLock_Standalone
-            KickLockDspTests KickLockFastTests KickLockAudioSmokeTests
-            KickLockAudioAcceptanceTests KickLockAudioStressTests
+            KickLockAudioSmokeTests KickLockAudioAcceptanceTests KickLockAudioStressTests
             KickLockHostAcceptanceTests KickLockGuiAcceptanceTests
             KickLockMalformedStateTests KickLockV2DspTests)
         target_compile_options(${target} PRIVATE /utf-8)

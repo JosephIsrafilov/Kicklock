@@ -23,8 +23,14 @@ void KickOnsetDetector::reset() noexcept
 
 void KickOnsetDetector::setParameters(double thresholdDb, double retriggerMs) noexcept
 {
-    threshold = std::pow(10.0, std::clamp(thresholdDb, -48.0, 0.0) / 20);
-    hold = static_cast<int>(std::lround(rate * std::clamp(retriggerMs, 20.0, 1000.0) / 1000));
+    const double clampedDb = std::clamp(thresholdDb, -48.0, 0.0);
+    const double clampedMs = std::clamp(retriggerMs, 20.0, 1000.0);
+    if (std::abs(clampedDb - lastThresholdDb) <= 1.0e-9 && std::abs(clampedMs - lastRetriggerMs) <= 1.0e-9)
+        return;
+    lastThresholdDb = clampedDb;
+    lastRetriggerMs = clampedMs;
+    threshold = std::pow(10.0, clampedDb / 20);
+    hold = static_cast<int>(std::lround(rate * clampedMs / 1000));
 }
 
 bool KickOnsetDetector::processSample(double left, double right) noexcept
@@ -34,7 +40,7 @@ bool KickOnsetDetector::processSample(double left, double right) noexcept
     slowLevel += slow * (level - slowLevel);
     if (remaining > 0)
         --remaining;
-    const bool above = fastLevel >= threshold && fastLevel > 1.5 * slowLevel;
+    const bool above = fastLevel >= threshold && (fastLevel > 1.35 * slowLevel || slowLevel < 0.5 * threshold);
     const bool trigger = above && !wasAbove && remaining == 0;
     wasAbove = above;
     if (trigger)

@@ -7,6 +7,7 @@ class PeakMonitorAndGuard
 public:
     void prepare(double rate) noexcept;
     void beginWindow() noexcept;
+    void decayWindow(double elapsedSeconds) noexcept;
     void process(float* bass, const float* dry, int channels, float kick, bool enabled) noexcept;
     float sumPeakDb() const noexcept;
     float peakDeltaDb() const noexcept;

@@ -15,6 +15,8 @@ private:
     double attack = 0, release = 0, slow = 0;
     double fastLevel = 0, slowLevel = 0;
     double threshold = 0.03;
+    double lastThresholdDb = -1000.0;
+    double lastRetriggerMs = -1.0;
     int hold = 0, remaining = 0;
     bool wasAbove = false;
 };

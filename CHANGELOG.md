@@ -6,6 +6,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.2.0]
+
+### Added
+- Dual-view UI in one plugin: minimal `SIMPLE` mode (`700 × 470`, default) with
+  onboarding overlay, trigger LED, status pill, smart single-knob `Duck` (auto-enables
+  `Low-Only` mode), and `Peak Guard`, plus full `PRO` studio mode (`920 × 580` /
+  `920 × 710`) with inactive-control dimming and persistent `uiViewMode` preference.
+- Concise architecture overview in `docs/ARCHITECTURE.md`.
+
+### Changed
+- Removed all v0.4.0 legacy code, analysis threads, compatibility parameters, dead UI,
+  obsolete docs, and legacy tests; state serialization now uses strict fail-closed
+  `stateVersion = 2` with full sanitization.
+- Optimized the KickLock 2 DSP core: fixed 512-point decimated FFT in
+  `AnalyticPhaseEstimator`, smaller/rate-limited `SubTaperAllPass` FIR basis rebuilds,
+  cached onset detector coefficients, cached host latency updates, 9 ms raised-cosine
+  latency-mode crossfade, and smoothed manual filter/crossover parameters.
+- Upgraded the trigger-locked oscilloscope to ~61 Hz progressive updates with a
+  physical-scale cached waveform layer and tiled diagonal cancellation hatching.
+- Calibrated DSP response: auto-normalized `KickShapedDucker` (consistent response
+  across kick levels, tuned `EDM Tight` and `Techno Rumble` presets), honest
+  `SHORT` (32 ms max) and `LIVE` (14–30 ms) `Optimize At` windows, and softer 808
+  onset detection.
+
+### Removed
+- v0.4.0 backwards compatibility (`KLNoteMap`, `KLDynamicStateMap`, `Legacy Compatibility`
+  group, and legacy v0.4.0 documentation).
+
 ## [2.0.0]
 
 ### Added

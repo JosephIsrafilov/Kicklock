@@ -1,9 +1,9 @@
 #include "AudioFixtureGenerators.h"
 
 #include "../DynamicReleaseFixture.h"
-#include "PhaseFixEngine.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace
@@ -430,14 +430,26 @@ namespace
                 referenceBass[(size_t) local] = (float) (0.4 * env * tone) + d.next();
             }
 
-            PhaseFixRenderSettings settings;
-            settings.phaseFilterEnabled = true;
-            settings.phaseFilterFreqHz = 80.0f;
-            settings.phaseFilterQ = 2.0f;
-            settings.phaseFilterStages = 2;
-            settings.delayInterpolation = InterpolationType::Linear;
-            std::vector<float> kickBody;
-            PhaseFixEngine::renderCandidate (referenceBass.data(), tail, sampleRate, settings, kickBody);
+            // 2-stage RBJ 2nd-order allpass cascade (freq=80 Hz, Q=2.0) matching JUCE makeAllPass.
+            const double w = 2.0 * kPi * 80.0 / sampleRate;
+            const double alpha = std::sin (w) / (2.0 * 2.0);
+            const double norm = 1.0 / (1.0 + alpha);
+            const double a1 = -2.0 * std::cos (w) * norm;
+            const double a2 = (1.0 - alpha) * norm;
+            std::array<double, 2> z1 {}, z2 {};
+            std::vector<float> kickBody ((size_t) tail, 0.0f);
+            for (int local = 0; local < tail; ++local)
+            {
+                double y = referenceBass[(size_t) local];
+                for (std::size_t stage = 0; stage < 2; ++stage)
+                {
+                    const double out = a2 * y + z1[stage];
+                    z1[stage] = a1 * y - a1 * out + z2[stage];
+                    z2[stage] = y - a2 * out;
+                    y = out;
+                }
+                kickBody[(size_t) local] = static_cast<float> (y);
+            }
 
             for (int local = 0; local < tail; ++local)
             {

@@ -17,6 +17,7 @@ private:
     juce::dsp::LinkwitzRileyFilter<double> crossover;
     ClicklessBypass dry, lowOnly;
     double rate = 48000, envelope = 0, attack = 0, release = 0, amount = 0;
+    double peakTracker = 0, peakRelease = 1;
     double releaseMs = 0, frequency = 0;
     float gain = 1;
 };

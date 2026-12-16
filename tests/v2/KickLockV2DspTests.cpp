@@ -869,7 +869,7 @@ public:
         }
     }
 
-    OracleEnergy causalOracleEnergy() const
+    OracleEnergy causalOracleEnergy(double optimize = 16.0) const
     {
         // Independent sample-indexed accumulation, using the exact unrotated
         // IIR branches and three identically configured low-pass filters.
@@ -879,9 +879,10 @@ public:
             filter->prepare(fs);
         OracleEnergy energy;
         energy.dimensions = 2;
-        const auto first = firstHit.lastOnset + 240;
-        const auto end = firstHit.lastOnset + 1104;
-        check(firstHit.lastDecision == end - 1, "LIVE decision ends at 23 ms after onset");
+        const auto first = firstHit.lastOnset + static_cast<int>(std::lround(fs * Engine::liveBodyStartMs / 1000.0));
+        const auto end = firstHit.lastOnset + static_cast<int>(std::lround(fs * std::clamp(optimize, 14.0, 30.0) / 1000.0));
+        const double rampSamples = static_cast<double>(std::lround(fs * Engine::liveBodyRampMs / 1000.0));
+        check(firstHit.lastDecision == end - 1, "LIVE decision ends at clamped Optimize At");
         const double cosine = std::cos(firstHit.angleRadians);
         const double sine = std::sin(firstHit.angleRadians);
         for (int n = 0; n < end; ++n)
@@ -891,7 +892,7 @@ public:
             const double q = qFilter.process(basis[1][n]);
             if (n < first)
                 continue;
-            const double w = 0.5 * (1 - std::cos(pi * std::min(1.0, (n - first) / 192.0)));
+            const double w = 0.5 * (1 - std::cos(pi * std::min(1.0, (n - first) / rampSamples)));
             const double bass = cosine * i - sine * q;
             energy.kick += w * k * k;
             energy.kickCross[0] += w * k * i;
@@ -978,9 +979,9 @@ void testEngineSweep()
                 if (fixture.live)
                 {
                     repeated.add(fixture.measure({takeLength + hitStart, hitLength}), false, false);
-                    causal.add(fixture.causalOracleEnergy(), false, false);
-                    check(decision + 432 <= window.first, "LIVE target starts after fade");
-                    latestFinish = std::max(latestFinish, (decision + 432 - hitStart) * 1000 / fs);
+                    causal.add(fixture.causalOracleEnergy(optimize), false, false);
+                    check(decision + 384 <= window.first, "LIVE target starts after fade");
+                    latestFinish = std::max(latestFinish, (decision + 384 - hitStart) * 1000 / fs);
                     check(fixture.aligned[hitStart + 71] == fixture.kick[hitStart + 71],
                           "LIVE kick remains sample-aligned");
                 }
@@ -1022,7 +1023,7 @@ void testEngineSweep()
             else
             {
                 printOracle("Live/Full repeat 0..80ms", materials[material], repeated);
-                printOracle("Live/Full causal 5..23ms", materials[material], causal);
+                printOracle("Live/Full causal 3.5..16ms", materials[material], causal);
                 check(causal.largestGap <= 0.15, "LIVE matches the sample-aligned causal energy oracle");
                 if (material == 0)
                     check(result.largestGap <= 0.25 && result.spread() <= 0.25 && result.worst > 1.5,
@@ -1033,7 +1034,7 @@ void testEngineSweep()
         }
         if (fixture.live)
         {
-            check(latestFinish >= 32 && latestFinish <= 33, "LIVE switches fully between 32 and 33 ms");
+            check(latestFinish >= 23 && latestFinish <= 25, "LIVE optimize=16 switches fully between 23 and 25 ms");
             std::cout << "LIVE latest_fade_end_ms=" << latestFinish << '\n';
         }
     }
@@ -1101,6 +1102,13 @@ void testOptimizeAndEdm()
             check(metrics.worst > 1.5, "EDM full hit is over 1.5 dB above the incoherent sum");
         }
     OracleFixture live({Engine::LatencyMode::Live, Engine::RotationMode::Full, "Live/Full"});
+    for (const double optimize : {5., 14., 22., 30., 80.})
+    {
+        live.render(0, 5, optimize);
+        const auto expectedEnd = static_cast<int>(std::lround(fs * std::clamp(optimize, 14.0, 30.0) / 1000.0));
+        check(live.firstHit.lastDecision == live.firstHit.lastOnset + expectedEnd - 1,
+              "LIVE Optimize At clamps honestly to 14..30 ms");
+    }
     for (const int material : {0, 2})
     {
         OracleMetrics metrics;
@@ -1109,9 +1117,9 @@ void testOptimizeAndEdm()
             // Test a fast EDM 808 glide separately from the 35-ms glide
             // retained in the slow-sweep diagnostics and Studio regression.
             live.render(material, phase, 36, true, 0.008);
-            metrics.add(live.measure({hitStart + 1632, 2208}), false, false);
+            metrics.add(live.measure({hitStart + 1824, 2016}), false, false);
         }
-        printOracle("EDM Live/Full 34..80ms", materials[material], metrics);
+        printOracle("EDM Live/Full 38..80ms", materials[material], metrics);
         check(metrics.worst > (material == 0 ? 1.5 : 0.5), "EDM LIVE exceeds constructive gain threshold after fade");
     }
 }
@@ -1129,6 +1137,19 @@ void testEngineTimingAndRealtime()
         triggers += detector.processSample(sample, sample);
     }
     check(triggers == 2, "M2 onset hold suppresses double trigger");
+    // Soft sinusoidal 808 kick with 6 ms attack ramp: all 4 hits detected, 0 double triggers.
+    detector.reset();
+    detector.setParameters(-24, 100);
+    int softTriggers = 0;
+    for (int i = 0; i < 48000; ++i)
+    {
+        const int local = i % 12000;
+        const double t = local / fs;
+        const double env = local < 288 ? (local / 288.0) : std::exp(-(t - 0.006) / 0.070);
+        const double sample = 0.5 * env * std::sin(2 * pi * 50 * t);
+        softTriggers += detector.processSample(sample, sample);
+    }
+    check(softTriggers == 4, "Soft 6 ms attack 808 kick triggers exactly once per hit");
     check(MusicalTime::milliseconds(MusicalTime::Unit::DottedEighth, 0, 120) == 375,
           "M2 musical units");
 
@@ -1387,6 +1408,16 @@ void testPostChain()
     ducker.process(&bass, 1, 1);
     check(bass == 0.314159f && ducker.getDuckGain() == 1, "ducker zero depth bypasses crossover");
     check(low < -10 && std::abs(high) < 0.02, "LR4 ducker reduces only low band");
+    ducker.prepare(fs, 1);
+    ducker.setParameters(KickShapedDucker::DuckMode::Full, 0.5, 140, 90);
+    for (int n = 0; n < 1000; ++n)
+    {
+        bass = 1.0f;
+        ducker.process(&bass, 1, 0.25118864f); // -12 dBFS kick
+    }
+    const double quietDb = db(bass);
+    check(std::abs(quietDb - (-6.02)) < 0.35, "auto-normalized ducker achieves ~-6 dB at 50% on a -12 dBFS kick");
+    std::cout << "Phase4 quiet_kick_ducker_50_dB=" << quietDb << '\n';
 
     SubMonoProcessor mono;
     double maxMidError = 0;
@@ -1557,17 +1588,38 @@ void testProcessorIntegration()
     };
     const auto get = [&](const char* id) { return state.getRawParameterValue(id)->load(); };
 
-    auto xml = juce::parseXML(R"(<PARAMETERS compareActiveSlot="0" compareSlot0DelayMs="2.75"
+    auto xml = juce::parseXML(R"(<PARAMETERS stateVersion="2" compareActiveSlot="0" compareSlot0DelayMs="2.75"
         compareSlot1DelayMs="-1.5"><PARAM id="delay_ms" value="2.75"/>
         <PARAM id="polarity_invert" value="1"/><PARAM id="allpass_freq" value="87"/>
-        <PARAM id="correction_mode" value="0"/></PARAMETERS>)");
+        <PARAM id="unknown_legacy_param" value="42"/></PARAMETERS>)");
     juce::MemoryBlock bytes;
     juce::AudioProcessor::copyXmlToBinary(*xml, bytes);
     processor.setStateInformation(bytes.getData(), int(bytes.getSize()));
-    const bool migrated = get("v2_align_mode") == 2 && get("v2_duck_mode") == 0
+    const bool migrated = get("v2_align_mode") == 0 && get("v2_duck_mode") == 0
         && get("v2_sub_mono_enable") == 0 && std::abs(get("delay_ms") - 2.75f) < 1e-5f
-        && get("polarity_invert") == 1 && std::abs(get("allpass_freq") - 87) < 1e-4f;
-    check(migrated, "legacy XML migrates to Static without losing manual overrides");
+        && get("polarity_invert") == 1 && std::abs(get("allpass_freq") - 87) < 1e-4f
+        && state.getParameter("unknown_legacy_param") == nullptr;
+    check(migrated, "v2 XML restores active controls and ignores unknown legacy PARAM entries");
+    check(formatSignedDelayMs(0.0f) == "0.00 ms" && formatSignedDelayMs(-0.0001f) == "0.00 ms"
+          && formatSignedDelayMs(4.32f) == "+4.32 ms" && formatSignedDelayMs(-4.32f) == "-4.32 ms",
+          "formatSignedDelayMs formats signs and zero snap");
+    {
+        using Layout = juce::AudioProcessor::BusesLayout;
+        const auto supports = [&](juce::AudioChannelSet in, juce::AudioChannelSet out, juce::AudioChannelSet sc) {
+            Layout l;
+            l.inputBuses.add(in);
+            l.inputBuses.add(sc);
+            l.outputBuses.add(out);
+            return processor.isBusesLayoutSupported(l);
+        };
+        const auto mono = juce::AudioChannelSet::mono();
+        const auto stereo = juce::AudioChannelSet::stereo();
+        const auto off = juce::AudioChannelSet::disabled();
+        check(supports(mono, mono, off) && supports(mono, mono, mono) && supports(stereo, stereo, off)
+              && supports(stereo, stereo, stereo) && !supports(mono, stereo, off)
+              && !supports(stereo, mono, off) && !supports(stereo, stereo, juce::AudioChannelSet::quadraphonic()),
+              "bus layout support enforces symmetric main buses and mono/stereo/disabled sidechain");
+    }
 
     set("v2_manual_phase_deg", 50);
     processor.selectCompareSlot(1);
@@ -1937,6 +1989,59 @@ void benchmarkStudio()
     }
 }
 
+void testPhase2Performance()
+{
+    KickLockAudioProcessor processor;
+    const auto prepStart = std::chrono::steady_clock::now();
+    processor.prepareToPlay(fs, 256);
+    const auto prepMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prepStart).count();
+    check(prepMs < 150.0, "Phase 2 prepareToPlay @ 48 kHz completes under 150 ms");
+
+    constexpr int blockSize = 128, frames = 24576;
+    juce::AudioBuffer<float> block(4, blockSize);
+    juce::MidiBuffer midi;
+    processor.applyFactoryPreset(5);
+    setParameter(processor, "v2_latency_mode", 0);
+    setParameter(processor, "v2_rotation_mode", 1);
+    setParameter(processor, "allpass_enable", 1);
+    processor.prepareToPlay(fs, blockSize);
+
+    std::vector<float> output;
+    output.reserve(frames);
+    std::size_t allocations = 0;
+    int nonFinite = 0;
+    const auto sweepStart = std::chrono::steady_clock::now();
+    for (int n = 0; n < frames; n += blockSize)
+    {
+        const float u = static_cast<float>(n) / static_cast<float>(frames);
+        setParameter(processor, "v2_manual_phase_deg", -120.0f + 240.0f * u);
+        setParameter(processor, "allpass_freq", 45.0f + 200.0f * u);
+        block.clear();
+        for (int i = 0; i < blockSize; ++i)
+        {
+            const float bass = static_cast<float>(0.4 * std::sin(2 * pi * 65 * (n + i) / fs));
+            block.setSample(0, i, bass);
+            block.setSample(1, i, bass);
+        }
+        {
+            AllocationGuard guard(allocations);
+            processor.processBlock(block, midi);
+        }
+        for (int i = 0; i < blockSize; ++i)
+            nonFinite += !std::isfinite(block.getSample(0, i)) + !std::isfinite(block.getSample(1, i));
+        if (n >= 8192)
+            output.insert(output.end(), block.getReadPointer(0), block.getReadPointer(0) + blockSize);
+    }
+    const double wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - sweepStart).count();
+    const double audioSeconds = static_cast<double>(frames) / fs;
+    const double hf = highBandDbfs(output);
+    check(allocations == 0 && nonFinite == 0 && hf < -52.0 && (audioSeconds / wallSeconds) > 2.0,
+          "Phase 2 rapid Sub-Taper Manual Phase and allpass_freq sweep stays click-free, finite, RT-safe and fast");
+    std::cout << "Phase2 prepare_ms=" << prepMs << " sweep_HF_dBFS=" << hf
+              << " sweep_realtime=" << (audioSeconds / wallSeconds) << "x allocations=" << allocations << '\n';
+    processor.releaseResources();
+}
+
 }
 
 int main(int argc, char** argv)
@@ -1967,6 +2072,7 @@ int main(int argc, char** argv)
     testLiveNeutralUsesOnePath();
     testManualAndStudioTransitions();
     testCleanV2Fixtures();
+    testPhase2Performance();
     benchmarkStudio();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -62,6 +62,7 @@ private:
     PeakMonitorAndGuard peak;
     ClicklessBypass bypass, polarityFade, allpassFade;
     juce::SmoothedValue<double> manualDelay;
+    juce::SmoothedValue<float> smoothAllpassFreq, smoothRotatorQ, smoothCrossoverFreq;
     juce::dsp::LinkwitzRileyFilter<double> manualLow, nominalLow;
     std::array<std::array<Allpass, 4>, 2> rotation {};
     std::array<double, 5> coefficients {1, 0, 0, 0, 0};
@@ -69,12 +70,13 @@ private:
     Manual overrides {};
     double rate = 48000, tempo = 120, scopeClock = 0;
     int channels = 0, mode = 0, controlCountdown = 0, write = 0, manualWrite = 0;
-    int hold = 0, seenHits = 0, onsetDelay = -1, scopeWrite = 0, captureWrite = 0;
-    int scopeTicks = 0;
-    float configuredManualCrossover = 0;
-    bool forcedBypass = false, capturing = false;
+    int hold = 0, seenHits = 0, onsetDelay = -1, pendingOnsetDelay = -1, scopeWrite = 0, captureWrite = 0;
+    int scopeTicks = 0, publishCountdown = 1, ticksSincePublish = 0, lastReportedLatency = -1;
+    int latencyFadePos = 1, latencyFadeLen = 1;
+    float configuredManualCrossover = 0, lastAllpassFreq = -1, lastRotatorQ = -1;
+    bool forcedBypass = false, capturing = false, manualFiltersSeeded = false;
     std::uint64_t sequence = 0;
-    std::uint32_t hitSequence = 0;
+    std::uint32_t hitSequence = 0, triggerSeq = 0;
     std::int64_t reportedDecision = -1;
     std::array<std::int64_t, 8> clashOnsets {};
     std::atomic<int> activeLatency {0};

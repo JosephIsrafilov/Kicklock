@@ -69,6 +69,8 @@ void ProcessorChain::prepare(double sampleRate, int count)
         crossover->setType(juce::dsp::LinkwitzRileyFilterType::lowpass);
     }
     configuredManualCrossover = 0;
+    lastAllpassFreq = lastRotatorQ = -1;
+    manualFiltersSeeded = false;
     rotation = {};
     ducker.prepare(rate, channels);
     mono.prepare(rate);
@@ -79,12 +81,21 @@ void ProcessorChain::prepare(double sampleRate, int count)
     allpassFade.prepare(rate);
     manualDelay.reset(rate, 0.015);
     manualDelay.setCurrentAndTargetValue(0);
+    smoothAllpassFreq.reset(rate, 0.012);
+    smoothRotatorQ.reset(rate, 0.012);
+    smoothCrossoverFreq.reset(rate, 0.012);
+    latencyFadeLen = detail::fadeLength(rate, 9.0);
+    latencyFadePos = latencyFadeLen;
+    lastReportedLatency = -1;
     mode = choiceIndex(controls[Latency], 2);
     activeLatency.store(engines[mode].getLatencySamples(), std::memory_order_release);
     autoAlign.store(false, std::memory_order_relaxed);
-    write = manualWrite = hold = seenHits = scopeWrite = captureWrite = scopeTicks = 0;
-    onsetDelay = -1;
+    write = manualWrite = hold = seenHits = scopeWrite = captureWrite = scopeTicks = ticksSincePublish = 0;
+    publishCountdown = kScopeSamples / 7;
+    onsetDelay = pendingOnsetDelay = -1;
+    triggerSeq = 0;
     capture = {};
+    capture.validSamples = kScopeSamples;
     reportedDecision = -1;
     clashOnsets.fill(-1);
     scopeRing = {};
@@ -98,7 +109,12 @@ void ProcessorChain::prepare(double sampleRate, int count)
 
 void ProcessorChain::syncHostLatency()
 {
-    processor.setLatencySamples(latency());
+    const int next = latency();
+    if (next != lastReportedLatency)
+    {
+        lastReportedLatency = next;
+        processor.setLatencySamples(next);
+    }
 }
 
 void ProcessorChain::timerCallback()
@@ -162,11 +178,12 @@ void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual) noex
         for (auto* bank : {&manualLines, &advanceLines})
             for (auto& line : *bank)
                 std::fill(line.begin(), line.end(), 0);
-        onsetDelay = -1;
+        onsetDelay = pendingOnsetDelay = -1;
         seenHits = 0;
         reportedDecision = -1;
         clashOnsets.fill(-1);
         capturing = false;
+        latencyFadePos = 0;
     }
     for (std::size_t i = 0; i < controls.size(); ++i)
         smoothed[i].setTargetValue(parameters[i]->load(std::memory_order_relaxed));
@@ -177,17 +194,18 @@ void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual) noex
     manualDelay.setTargetValue(rate * neutralAtZero(manual.delayMs) / 1000);
     polarityFade.setBypassed(manual.polarity);
     allpassFade.setBypassed(manual.allpass);
-    const double w = 2 * detail::pi * std::min(double(manual.frequency), rate * 0.45) / rate;
-    const double alpha = std::sin(w) / (2 * manual.q);
-    const double scale = 1 / (1 + alpha);
-    const double a1 = -2 * std::cos(w) * scale;
-    const double a2 = (1 - alpha) * scale;
-    coefficients = {a2, a1, 1, a1, a2};
-    if (manual.crossover && configuredManualCrossover != manual.crossoverHz)
+    if (!manualFiltersSeeded)
     {
-        configuredManualCrossover = manual.crossoverHz;
-        for (auto* crossover : {&manualLow, &nominalLow})
-            crossover->setCutoffFrequency(std::min(double(configuredManualCrossover), rate * 0.45));
+        smoothAllpassFreq.setCurrentAndTargetValue(manual.frequency);
+        smoothRotatorQ.setCurrentAndTargetValue(manual.q);
+        smoothCrossoverFreq.setCurrentAndTargetValue(manual.crossoverHz);
+        manualFiltersSeeded = true;
+    }
+    else
+    {
+        smoothAllpassFreq.setTargetValue(manual.frequency);
+        smoothRotatorQ.setTargetValue(manual.q);
+        smoothCrossoverFreq.setTargetValue(manual.crossoverHz);
     }
     controlCountdown = 0;
 }
@@ -212,12 +230,36 @@ void ProcessorChain::updateControls() noexcept
     ducker.setParameters(static_cast<KickShapedDucker::DuckMode>(choiceIndex(controls[Duck], 2)), controls[Amount] / 100,
                          controls[DuckFrequency], controls[Release]);
     mono.setParameters(controls[Mono] > 0.5f, controls[MonoFrequency]);
+
+    const float apFreq = smoothAllpassFreq.getCurrentValue();
+    const float apQ = std::max(0.05f, smoothRotatorQ.getCurrentValue());
+    if (std::abs(apFreq - lastAllpassFreq) > 1.0e-4f || std::abs(apQ - lastRotatorQ) > 1.0e-5f)
+    {
+        lastAllpassFreq = apFreq;
+        lastRotatorQ = apQ;
+        const double w = 2 * detail::pi * std::min(double(apFreq), rate * 0.45) / rate;
+        const double alpha = std::sin(w) / (2 * apQ);
+        const double scale = 1 / (1 + alpha);
+        const double a1 = -2 * std::cos(w) * scale;
+        const double a2 = (1 - alpha) * scale;
+        coefficients = {a2, a1, 1, a1, a2};
+    }
+    const float xoverHz = smoothCrossoverFreq.getCurrentValue();
+    if (overrides.crossover && std::abs(configuredManualCrossover - xoverHz) > 1.0e-4f)
+    {
+        configuredManualCrossover = xoverHz;
+        for (auto* crossover : {&manualLow, &nominalLow})
+            crossover->setCutoffFrequency(std::min(double(configuredManualCrossover), rate * 0.45));
+    }
 }
 
 ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, bool sidechain) noexcept
 {
     for (auto p : {Threshold, Optimize, Retrigger, Phase, Taper, Amount, DuckFrequency, Release, MonoFrequency})
         controls[p] = smoothed[p].getNextValue();
+    smoothAllpassFreq.getNextValue();
+    smoothRotatorQ.getNextValue();
+    smoothCrossoverFreq.getNextValue();
     if (--controlCountdown <= 0)
     {
         updateControls();
@@ -254,6 +296,9 @@ ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, boo
     const double extraDelay = std::max(0.0, delaySamples);
     const double polarity = 1 - 2 * polarityFade.nextMix();
     const double allpass = allpassFade.nextMix();
+    const float latencyGain = latencyFadePos < latencyFadeLen
+        ? static_cast<float>(detail::raisedCosine(static_cast<double>(++latencyFadePos) / latencyFadeLen))
+        : 1.0f;
     std::array<float, 2> dry {};
     for (int ch = 0; ch < channels; ++ch)
     {
@@ -276,6 +321,8 @@ ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, boo
             filtered = rotation[ch][stage].tick(filtered, coefficients);
         if (overrides.crossover || extraDelay != 0 || polarity != 1 || allpass != 0)
             result.bass[ch] = static_cast<float>(high + std::lerp(wet, filtered, allpass));
+        if (latencyGain < 1.0f)
+            result.bass[ch] *= latencyGain;
     }
     write = (write + 1) % capacity;
     manualWrite = (manualWrite + 1) % manualCapacity;
@@ -304,15 +351,19 @@ ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, boo
 
 void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
 {
+    static constexpr int kPublishTicks = kScopeSamples / 7; // ~16.4 ms (~61 Hz)
     const auto& telemetry = engines[mode].getTelemetry();
     if (telemetry.detectedHits != seenHits)
     {
         seenHits = telemetry.detectedHits;
+        ++triggerSeq;
         const auto slot = hitSequence % capture.clashMap.size();
         clashOnsets[slot] = telemetry.lastOnset;
         capture.clashMap[slot] = {0, 0, -120, false, ++hitSequence};
-        if (onsetDelay < 0 && !capturing)
+        if (onsetDelay < 0)
             onsetDelay = latency();
+        else
+            pendingOnsetDelay = latency();
     }
     if (telemetry.lastDecision != reportedDecision)
     {
@@ -334,7 +385,8 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
     if (onsetDelay == 0)
     {
         capturing = true;
-        onsetDelay = -1;
+        onsetDelay = pendingOnsetDelay;
+        pendingOnsetDelay = -1;
         constexpr int pre = kScopePreTriggerSamples;
         captureWrite = 0;
         for (int n = 0; n < pre; ++n)
@@ -347,9 +399,16 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
             capture.sum[n] = earlier.wet + earlier.kick;
             ++captureWrite;
         }
+        // Surface the newly aligned transient quickly (~8 ms) instead of waiting a full window.
+        publishCountdown = std::max(1, kPublishTicks / 2);
     }
-    else if (onsetDelay > 0)
-        --onsetDelay;
+    else
+    {
+        if (onsetDelay > 0)
+            --onsetDelay;
+        if (pendingOnsetDelay > 0)
+            --pendingOnsetDelay;
+    }
 
     scopeClock += kScopeSamples;
     const double interval = rate * 0.115;
@@ -359,6 +418,10 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
     scopeRing[scopeWrite] = frame;
     scopeWrite = (scopeWrite + 1) % kScopeSamples;
     ++scopeTicks;
+    ++ticksSincePublish;
+    if (publishCountdown > 0)
+        --publishCountdown;
+
     if (capturing)
     {
         const int n = captureWrite++;
@@ -370,10 +433,18 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
         if (captureWrite == kScopeSamples)
         {
             capturing = false;
+            capture.validSamples = kScopeSamples;
             publishScope(present, true);
+            publishCountdown = kPublishTicks;
+        }
+        else if (publishCountdown == 0)
+        {
+            capture.validSamples = captureWrite;
+            publishScope(present, true);
+            publishCountdown = kPublishTicks;
         }
     }
-    else if (scopeTicks >= kScopeSamples)
+    else if (publishCountdown == 0)
     {
         for (int n = 0; n < kScopeSamples; ++n)
         {
@@ -384,7 +455,9 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
             capture.duckGain[n] = sample.gain;
             capture.sum[n] = sample.wet + sample.kick;
         }
+        capture.validSamples = kScopeSamples;
         publishScope(present, false);
+        publishCountdown = kPublishTicks;
     }
 }
 
@@ -407,9 +480,11 @@ void ProcessorChain::publishScope(bool present, bool triggerLocked) noexcept
     capture.alignMode = choiceIndex(controls[Align], 2);
     capture.latencyMode = mode;
     capture.rotationMode = choiceIndex(controls[Rotation], 2);
+    capture.triggerSeq = triggerSeq;
     capture.frameSeq = ++sequence;
     scope.publish(capture);
-    peak.beginWindow();
+    peak.decayWindow(static_cast<double>(ticksSincePublish) * 0.115 / kScopeSamples);
+    ticksSincePublish = 0;
     scopeTicks = 0;
 }
 }

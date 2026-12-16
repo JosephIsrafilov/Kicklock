@@ -172,8 +172,9 @@ void PhaseAlignmentEngine::detect(double left, double right) noexcept
     if (liveBody)
     {
         const int first = samples(liveBodyStartMs);
-        const int end = samples(liveBodyEndMs);
-        pending[eventCount++] = {clock, clock + end - 1, end - first, 0, end - first, {}};
+        const int end = samples(std::clamp(optimizeMs, 14.0, 30.0));
+        const int width = std::max(2, end - first);
+        pending[eventCount++] = {clock, clock + end - 1, width, 0, width, {}};
         return;
     }
     const int hannWidth = std::max(2, samples(widthMs));

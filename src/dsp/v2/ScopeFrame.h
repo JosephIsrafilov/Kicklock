@@ -15,6 +15,8 @@ struct ScopeFrame
     std::array<ClashHit, 8> clashMap;
     bool triggerLocked, sidechainPresent, bypassed, overZeroDb, autoAlignOnceActive;
     int latencySamples, alignMode, latencyMode, rotationMode;
+    int validSamples = kScopeSamples;
+    std::uint32_t triggerSeq = 0;
     std::uint64_t frameSeq;
 };
 }

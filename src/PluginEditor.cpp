@@ -10,7 +10,8 @@ namespace
 {
 using namespace kicklock::ui::v2;
 using APVTS = juce::AudioProcessorValueTreeState;
-constexpr int logicalWidth = 920, defaultHeight = 580, advancedHeight = 710;
+constexpr int simpleWidth = 700, simpleHeight = 470;
+constexpr int proWidth = 920, proHeight = 580, proAdvancedHeight = 710;
 constexpr std::array scales {0.8f, 0.9f, 1.f, 1.25f, 1.5f, 1.75f};
 
 class Segments final : public juce::Component
@@ -68,7 +69,7 @@ struct Dial final : juce::Component
         slider.setTooltip(juce::String(name) + " - double-click dial to reset; click the value to type");
         slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
         slider.setRotaryParameters(juce::MathConstants<float>::pi * 1.24f, juce::MathConstants<float>::pi * 2.76f, true);
-        slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, large ? 70 : 62, large ? 19 : 16);
+        slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, large ? 72 : 62, large ? 19 : 16);
         auto* parameter = state.getParameter(id);
         slider.setDoubleClickReturnValue(true, parameter->convertFrom0to1(parameter->getDefaultValue()));
         addAndMakeVisible(slider);
@@ -78,10 +79,15 @@ struct Dial final : juce::Component
             slider.textFromValueFunction = [](double value) { return juce::String(juce::roundToInt(value)); };
         if (unit.isNotEmpty()) slider.setTextValueSuffix(unit);
     }
+    void setTitleText(const juce::String& title, float fontSize)
+    {
+        label.setText(title, juce::dontSendNotification);
+        label.setFont(font(fontSize, true));
+    }
     void resized() override
     {
         auto a = getLocalBounds();
-        label.setBounds(a.removeFromTop(15));
+        label.setBounds(a.removeFromTop(16));
         slider.setBounds(a);
     }
     juce::Label label;
@@ -102,19 +108,25 @@ public:
         setLookAndFeel(&look);
         setOpaque(true);
         setName("KickLock 2");
+
         for (auto* part : std::initializer_list<juce::Component*>{&align, &latency, &rotation, &scope, &telemetry, &preset, &scale})
             addAndMakeVisible(*part);
-        for (auto* button : {&a, &b, &copy, &undo, &redo, &bypass, &theme, &advancedToggle})
+        for (auto* button : {&simpleBtn, &proBtn, &a, &b, &copy, &undo, &redo, &bypass, &theme, &advancedToggle})
         {
             button->setName(button->getButtonText());
             addAndMakeVisible(*button);
         }
+        simpleBtn.setTooltip("Minimal one-glance phase locking view");
+        proBtn.setTooltip("Full studio view with modes, Clash Map, and expert controls");
+        simpleBtn.onClick = [this] { setProView(false); };
+        proBtn.onClick = [this] { setProView(true); };
+
         a.onClick = [this] { selectSlot(0); };
         b.onClick = [this] { selectSlot(1); };
         copy.onClick = [this] { processor.copyActiveCompareSlotToOther(); };
         copy.setTooltip("Copy all current parameters to the other comparison slot");
-        undo.onClick = [this] { processor.undo(); updateUtilities(); };
-        redo.onClick = [this] { processor.redo(); updateUtilities(); };
+        undo.onClick = [this] { suppressSmartDuck = true; processor.undo(); suppressSmartDuck = false; updateUtilities(); };
+        redo.onClick = [this] { suppressSmartDuck = true; processor.redo(); suppressSmartDuck = false; updateUtilities(); };
         bypass.setClickingTogglesState(true);
         bypassAttachment = std::make_unique<APVTS::ButtonAttachment>(p.apvts, "v2_bypass", bypass);
         theme.setTooltip("Switch dark / light appearance");
@@ -122,13 +134,20 @@ public:
         advancedToggle.setName("Manual / Advanced");
         advancedToggle.setClickingTogglesState(true);
         advancedToggle.onClick = [this] { setAdvanced(advancedToggle.getToggleState()); };
+
         preset.setName("Factory Preset");
         preset.setTooltip("KickLock 2 factory presets");
         for (int i = 0; i < p.getNumPrograms(); ++i) preset.addItem(p.getProgramName(i), i + 1);
         preset.onChange = [this] {
-            if (preset.getSelectedItemIndex() >= 0) processor.setCurrentProgram(preset.getSelectedItemIndex());
+            if (preset.getSelectedItemIndex() >= 0)
+            {
+                suppressSmartDuck = true;
+                processor.setCurrentProgram(preset.getSelectedItemIndex());
+                suppressSmartDuck = false;
+            }
             updateUtilities();
         };
+
         scale.setName("UI Scale");
         scale.setTooltip("Scale the editor without changing the project audio");
         for (size_t i = 0; i < scales.size(); ++i)
@@ -151,10 +170,32 @@ public:
             mainDials[i] = std::make_unique<Dial>(p.apvts, mainIds[i], mainNames[i], mainUnits[i], true);
             addAndMakeVisible(*mainDials[i]);
         }
+
+        // Smart 1-knob Duck in SIMPLE mode: turning Duck up from Off engages Low-Only immediately.
+        mainDials[3]->slider.onValueChange = [this] {
+            if (suppressSmartDuck || isPro)
+                return;
+            if (mainDials[3]->slider.getValue() > 0.5)
+            {
+                auto* modeParam = processor.apvts.getParameter("v2_duck_mode");
+                if (modeParam != nullptr && kicklock::v2::detail::choiceIndex(
+                        processor.apvts.getRawParameterValue("v2_duck_mode")->load(std::memory_order_relaxed), 2) == 0)
+                {
+                    modeParam->beginChangeGesture();
+                    modeParam->setValueNotifyingHost(modeParam->convertTo0to1(2.0f));
+                    modeParam->endChangeGesture();
+                }
+            }
+        };
+
         attachChoice(*this, optimizeSync, "v2_optimize_at_sync", "Optimize Sync");
         attachChoice(*this, retriggerSync, "v2_retrigger_sync", "ReTrigger Sync");
         attachChoice(*this, duckMode, "v2_duck_mode", "Duck Mode");
         attachButton(*this, subMono, "v2_sub_mono_enable");
+        simplePeakGuard.setName("Simple Peak Guard");
+        simplePeakGuard.setTooltip("Soft-limit Kick + Bass peaks to prevent +6 dB clipping");
+        attachButton(*this, simplePeakGuard, "v2_peak_guard");
+
         constexpr const char* advancedIds[] {"v2_manual_phase_deg", "delay_ms", "allpass_freq", "rotatorQ",
             "crossover_freq", "v2_sub_taper_freq", "v2_duck_crossover", "v2_duck_release_ms"};
         constexpr const char* advancedNames[] {"Manual Phase", "Delay", "Filter Freq", "Filter Q",
@@ -175,12 +216,40 @@ public:
         advancedAuto.onClick = [this] { processor.triggerAutoAlignOnce(); };
         advanced.addChildComponent(advancedAuto);
         autoVisibility = std::make_unique<juce::ParameterAttachment>(*p.apvts.getParameter("v2_align_mode"),
-            [this](float value) { advancedAuto.setVisible(value >= 1.5f); });
+            [this](float value) { advancedAuto.setVisible(value >= 1.5f); updateControlStates(); });
         autoVisibility->sendInitialUpdate();
+
+        applyViewVisibility();
         updateUtilities();
+        updateControlStates();
     }
 
     ~Surface() override { setLookAndFeel(nullptr); }
+
+    void setProView(bool nextPro)
+    {
+        processor.setProView(nextPro);
+        refreshPreferences();
+    }
+
+    void applyViewVisibility()
+    {
+        simpleBtn.setToggleState(!isPro, juce::dontSendNotification);
+        proBtn.setToggleState(isPro, juce::dontSendNotification);
+        scope.setCompactMode(!isPro);
+
+        for (auto* widget : std::initializer_list<juce::Component*>{
+                &align, &latency, &rotation, &a, &b, &copy, &undo, &redo, &telemetry,
+                &optimizeSync, &retriggerSync, &duckMode, &subMono, &advancedToggle, mainDials[4].get()})
+            widget->setVisible(isPro);
+
+        simplePeakGuard.setVisible(!isPro);
+        advanced.setVisible(isPro && expanded);
+        mainDials[3]->setTitleText(isPro ? "Duck Amount" : "Duck", 12.5f);
+        for (int i = 0; i < 4; ++i)
+            mainDials[size_t(i)]->setVisible(true);
+    }
+
     void refreshPreferences()
     {
         const bool light = processor.getLightTheme();
@@ -192,6 +261,13 @@ public:
             sendLookAndFeelChange();
             repaint();
         }
+        const bool wantPro = processor.getProView();
+        const bool viewChanged = (wantPro != isPro);
+        if (viewChanged)
+        {
+            isPro = wantPro;
+            applyViewVisibility();
+        }
         scope.syncPreferences();
         const float wanted = processor.getUiScale();
         const auto nearest = std::min_element(scales.begin(), scales.end(), [wanted](float l, float r) {
@@ -200,15 +276,20 @@ public:
         const int scaleIndex = int(nearest - scales.begin());
         if (scale.getSelectedItemIndex() != scaleIndex)
             scale.setSelectedItemIndex(scaleIndex, juce::dontSendNotification);
-        const int h = expanded ? advancedHeight : defaultHeight;
-        if (getWidth() != logicalWidth || getHeight() != h || renderScale != *nearest)
+
+        const int w = isPro ? proWidth : simpleWidth;
+        const int h = isPro ? (expanded ? proAdvancedHeight : proHeight) : simpleHeight;
+        if (getWidth() != w || getHeight() != h || std::abs(renderScale - *nearest) > 1.0e-5f || viewChanged)
         {
             renderScale = *nearest;
-            setSize(logicalWidth, h);
+            setSize(w, h);
+            resized();
             setTransform(juce::AffineTransform::scale(renderScale));
-            editor.setSize(juce::roundToInt(logicalWidth * renderScale), juce::roundToInt(h * renderScale));
+            editor.setSize(juce::roundToInt(w * renderScale), juce::roundToInt(h * renderScale));
+            repaint();
         }
     }
+
     void updateUtilities()
     {
         const auto current = processor.getActiveCompareSlot();
@@ -219,9 +300,59 @@ public:
         const auto program = processor.getCurrentProgram();
         if (preset.getSelectedItemIndex() != program)
             preset.setSelectedItemIndex(program, juce::dontSendNotification);
+        updateControlStates();
     }
+
+    void updateControlStates()
+    {
+        const auto raw = [this](const char* id) {
+            return processor.apvts.getRawParameterValue(id)->load(std::memory_order_relaxed);
+        };
+        const int alignIdx = kicklock::v2::detail::choiceIndex(raw("v2_align_mode"), 2);
+        const int rotIdx = kicklock::v2::detail::choiceIndex(raw("v2_rotation_mode"), 2);
+        const int duckIdx = kicklock::v2::detail::choiceIndex(raw("v2_duck_mode"), 2);
+        const bool monoOn = raw("v2_sub_mono_enable") > 0.5f;
+        const bool apOn = raw("allpass_enable") > 0.5f;
+        const bool xoverOn = raw("crossover_enable") > 0.5f;
+        const bool triggerActive = (!isPro) || (alignIdx != 2) || lastAutoAlignActive;
+        constexpr float dim = 0.42f;
+
+        mainDials[0]->setAlpha(triggerActive ? 1.0f : dim);
+        mainDials[1]->setAlpha(triggerActive ? 1.0f : dim);
+        mainDials[2]->setAlpha(triggerActive ? 1.0f : dim);
+        optimizeSync.setAlpha(triggerActive ? 1.0f : dim);
+        retriggerSync.setAlpha(triggerActive ? 1.0f : dim);
+
+        mainDials[3]->setAlpha((!isPro || duckIdx != 0) ? 1.0f : dim);
+        mainDials[4]->setAlpha(monoOn ? 1.0f : dim);
+
+        moreDials[2]->setAlpha(apOn ? 1.0f : dim);     // Filter Freq
+        moreDials[3]->setAlpha(apOn ? 1.0f : dim);     // Filter Q
+        stages.setAlpha(apOn ? 1.0f : dim);
+        moreDials[4]->setAlpha(xoverOn ? 1.0f : dim);  // Crossover Freq
+        moreDials[5]->setAlpha(rotIdx == 1 ? 1.0f : dim); // Sub-Taper Freq
+        moreDials[6]->setAlpha(duckIdx == 2 ? 1.0f : dim); // Duck Crossover
+        moreDials[7]->setAlpha(duckIdx != 0 ? 1.0f : dim); // Duck Release
+
+        moreDials[0]->slider.setTooltip(alignIdx == 2
+            ? "Main manual phase rotation angle"
+            : "Phase trim offset added on top of automatic alignment");
+    }
+
     void display(const kicklock::v2::ScopeFrame& frame)
     {
+        if (!triggerSeeded)
+        {
+            lastTriggerSeq = frame.triggerSeq;
+            triggerSeeded = true;
+        }
+        else if (frame.triggerSeq != lastTriggerSeq)
+        {
+            lastTriggerSeq = frame.triggerSeq;
+            triggerPulse = 1.0f;
+        }
+        lastAutoAlignActive = frame.autoAlignOnceActive;
+        scope.setTriggerPulse(triggerPulse);
         scope.setFrame(frame);
         telemetry.setFrame(frame);
         if (advancedAuto.isEnabled() == frame.autoAlignOnceActive)
@@ -229,23 +360,55 @@ public:
             advancedAuto.setEnabled(!frame.autoAlignOnceActive);
             advancedAuto.setButtonText(frame.autoAlignOnceActive ? "Collecting 4 hits..." : "Auto Align Once");
         }
+        updateControlStates();
     }
+
+    void tickPulse()
+    {
+        if (triggerPulse > 0.0f)
+        {
+            triggerPulse = std::max(0.0f, triggerPulse - 0.08f);
+            scope.setTriggerPulse(triggerPulse);
+            if (!isPro)
+                repaint(18, 344, 155, 30);
+            scope.repaint();
+        }
+    }
+
     juce::Colour background() const { return look.colours().background; }
 
     void paint(juce::Graphics& g) override
     {
         const auto& p = look.colours();
         g.fillAll(p.background);
+        if (!isPro)
+        {
+            panel(g, {12, 10, 676, 48}, p, 8);
+            g.setColour(p.accent.withAlpha(0.16f));
+            g.fillRoundedRectangle(22, 20, 28, 28, 7);
+            g.setColour(p.accent);
+            juce::Path mark;
+            mark.startNewSubPath(26, 35);
+            mark.lineTo(31, 35); mark.lineTo(34, 26); mark.lineTo(38, 41); mark.lineTo(42, 32); mark.lineTo(46, 32);
+            g.strokePath(mark, juce::PathStrokeType(1.75f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            text(g, "KickLock 2", {56, 15, 114, 24}, p.text, 20.5f, juce::Justification::centredLeft, true);
+            text(g, "PHASE LOCK", {57, 38, 100, 12}, p.muted, 8.8f, juce::Justification::centredLeft, true);
+
+            panel(g, {12, 342, 676, 116}, p, 8);
+            g.setColour(p.border);
+            for (int x : {181, 350, 519}) g.drawVerticalLine(x, 356, 444);
+            return;
+        }
+
         panel(g, {12, 9, 896, 62}, p, 7);
         g.setColour(p.accent.withAlpha(0.16f));
-        g.fillRoundedRectangle(24, 19, 30, 30, 7);
+        g.fillRoundedRectangle(24, 15, 28, 28, 7);
         g.setColour(p.accent);
         juce::Path mark;
-        mark.startNewSubPath(29, 35);
-        mark.lineTo(34, 35); mark.lineTo(38, 25); mark.lineTo(42, 42); mark.lineTo(46, 32); mark.lineTo(50, 32);
-        g.strokePath(mark, juce::PathStrokeType(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        text(g, "KickLock 2", {62, 15, 138, 27}, p.text, 23.5f, juce::Justification::centredLeft, true);
-        text(g, "KICK / BASS PHASE ALIGNMENT", {24, 50, 176, 13}, p.muted, 9.4f, juce::Justification::centredLeft, true);
+        mark.startNewSubPath(28, 30);
+        mark.lineTo(33, 30); mark.lineTo(36, 21); mark.lineTo(40, 36); mark.lineTo(44, 27); mark.lineTo(48, 27);
+        g.strokePath(mark, juce::PathStrokeType(1.75f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        text(g, "KickLock 2", {59, 13, 140, 26}, p.text, 22.f, juce::Justification::centredLeft, true);
         text(g, "ALIGN", {213, 12, 168, 13}, p.muted, 9.f, juce::Justification::centredLeft, true);
         text(g, "LATENCY", {394, 12, 237, 13}, p.muted, 9.f, juce::Justification::centredLeft, true);
         text(g, "ROTATION", {644, 12, 253, 13}, p.muted, 9.f, juce::Justification::centredLeft, true);
@@ -264,8 +427,42 @@ public:
         }
     }
 
+    void paintOverChildren(juce::Graphics& g) override
+    {
+        if (isPro)
+            return;
+        const auto& p = look.colours();
+        const bool active = triggerPulse > 0.05f;
+        const auto colour = active ? p.good.interpolatedWith(p.accent, triggerPulse * 0.5f) : p.muted.withAlpha(0.35f);
+        if (active)
+        {
+            g.setColour(colour.withAlpha(0.28f * triggerPulse));
+            g.fillEllipse(127.f, 354.f, 14.f, 14.f);
+        }
+        g.setColour(colour);
+        g.fillEllipse(130.f, 357.f, 8.f, 8.f);
+    }
+
     void resized() override
     {
+        if (!isPro)
+        {
+            simpleBtn.setBounds(178, 22, 58, 24);
+            proBtn.setBounds(238, 22, 58, 24);
+            preset.setBounds(312, 23, 148, 22);
+            bypass.setBounds(466, 23, 68, 22);
+            theme.setBounds(540, 23, 58, 22);
+            scale.setBounds(604, 23, 74, 22);
+            scope.setBounds(12, 66, 676, 268);
+            for (int i = 0; i < 3; ++i)
+                mainDials[size_t(i)]->setBounds(28 + i * 169, 353, 134, 92);
+            mainDials[3]->setBounds(535, 349, 134, 82);
+            simplePeakGuard.setBounds(550, 433, 104, 19);
+            return;
+        }
+
+        simpleBtn.setBounds(24, 47, 85, 20);
+        proBtn.setBounds(111, 47, 85, 20);
         align.setBounds(213, 25, 168, 19);
         latency.setBounds(394, 25, 237, 19);
         rotation.setBounds(644, 25, 252, 19);
@@ -295,13 +492,20 @@ public:
         listen.setBounds(676, 86, 68, 23);
         advancedAuto.setBounds(750, 86, 132, 23);
     }
+
     void updateStatus() { telemetry.updateStatus(); }
 private:
-    void selectSlot(int slot) { processor.selectCompareSlot(slot); updateUtilities(); }
+    void selectSlot(int slot)
+    {
+        suppressSmartDuck = true;
+        processor.selectCompareSlot(slot);
+        suppressSmartDuck = false;
+        updateUtilities();
+    }
     void setAdvanced(bool on)
     {
         expanded = on;
-        advanced.setVisible(on);
+        advanced.setVisible(isPro && on);
         advancedToggle.setButtonText(on ? "Manual / Advanced  ^" : "Manual / Advanced  v");
         refreshPreferences();
     }
@@ -313,7 +517,8 @@ private:
     }
     void attachButton(juce::Component& parent, juce::TextButton& button, const char* id)
     {
-        button.setName(button.getButtonText());
+        if (button.getName().isEmpty())
+            button.setName(button.getButtonText());
         button.setClickingTogglesState(true);
         parent.addAndMakeVisible(button);
         buttonAttachments.push_back(std::make_unique<APVTS::ButtonAttachment>(processor.apvts, id, button));
@@ -326,9 +531,10 @@ private:
     TelemetryStrip telemetry;
     juce::Component advanced;
     juce::ComboBox preset, scale, optimizeSync, retriggerSync, duckMode, stages, listen;
-    juce::TextButton a {"A"}, b {"B"}, copy {"Copy"}, undo {"Undo"}, redo {"Redo"}, bypass {"Bypass"}, theme {"Dark"},
-        advancedToggle {"Manual / Advanced  v"}, subMono {"Sub Mono"}, polarity {"Polarity"}, phaseFilter {"Phase Filter"},
-        crossover {"Crossover"}, peakGuard {"Peak Guard"}, advancedAuto {"Auto Align Once"};
+    juce::TextButton simpleBtn {"SIMPLE"}, proBtn {"PRO"}, a {"A"}, b {"B"}, copy {"Copy"}, undo {"Undo"}, redo {"Redo"},
+        bypass {"Bypass"}, theme {"Dark"}, advancedToggle {"Manual / Advanced  v"}, simplePeakGuard {"Peak Guard"},
+        subMono {"Sub Mono"}, polarity {"Polarity"}, phaseFilter {"Phase Filter"}, crossover {"Crossover"},
+        peakGuard {"Peak Guard"}, advancedAuto {"Auto Align Once"};
     std::array<std::unique_ptr<Dial>, 5> mainDials;
     std::array<std::unique_ptr<Dial>, 8> moreDials;
     std::unique_ptr<APVTS::ButtonAttachment> bypassAttachment;
@@ -336,7 +542,10 @@ private:
     std::vector<std::unique_ptr<APVTS::ButtonAttachment>> buttonAttachments;
     std::unique_ptr<juce::ParameterAttachment> autoVisibility;
     juce::TooltipWindow tooltip;
-    bool isLight = false, expanded = false;
+    bool isLight = false, isPro = false, expanded = false, suppressSmartDuck = false, triggerSeeded = false;
+    bool lastAutoAlignActive = false;
+    std::uint32_t lastTriggerSeq = 0;
+    float triggerPulse = 0.0f;
     float renderScale = 0;
 };
 
@@ -371,6 +580,7 @@ bool KickLockAudioProcessorEditor::updateTelemetry(double time)
 {
     if (lastUpdate >= 0 && time >= lastUpdate && time - lastUpdate < (1.0 / 60.0 - 1e-9)) return false;
     lastUpdate = time;
+    surface->tickPulse();
     surface->refreshPreferences();
     surface->updateUtilities();
     surface->updateStatus();
