@@ -487,10 +487,13 @@ private:
             const auto dismissed = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f);
 
             const auto cx = plot.getCentreX(), cy = plot.getCentreY();
-            const juce::Rectangle<int> panelProbe { cx - 182, cy + 24, 25, 5 };
+            // Probe an unlettered corner away from the Optimize At shading,
+            // plus the neighbouring plot outside the rounded card.
+            const juce::Rectangle<int> panelProbe { cx + 180, cy + 24, 25, 5 };
+            const juce::Rectangle<int> outsideCard { cx + 235, cy + 24, 25, 5 };
             const juce::Rectangle<int> title { cx - 165, cy - 24, 330, 23 };
             const juce::Rectangle<int> subtitle { cx - 190, cy, 380, 23 };
-            const auto region = panelProbe.getUnion(title).getUnion(subtitle);
+            const auto region = panelProbe.getUnion(outsideCard).getUnion(title).getUnion(subtitle);
             expect(onboarding.isValid() && dismissed.isValid()
                    && plot.contains(region) && onboarding.getBounds().contains(region)
                    && dismissed.getBounds().contains(region), "onboarding probes are inside the rendered plot");
@@ -505,8 +508,12 @@ private:
                 int paintedPanel = 0;
                 for (int y = panelProbe.getY(); y < panelProbe.getBottom(); ++y)
                     for (int x = panelProbe.getX(); x < panelProbe.getRight(); ++x)
-                        if (addedBrightness(x, y) > 0.015f)
+                    {
+                        const auto inside = onboarding.getPixelAt(x, y).getBrightness();
+                        const auto outside = onboarding.getPixelAt(x + outsideCard.getX() - panelProbe.getX(), y).getBrightness();
+                        if (std::abs(addedBrightness(x, y)) > 0.015f && inside - outside > 0.015f)
                             ++paintedPanel;
+                    }
                 expectGreaterOrEqual(paintedPanel, 100, "onboarding paints a solid card over the empty scope");
 
                 const auto inkColumns = [&](juce::Rectangle<int> area)
