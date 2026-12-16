@@ -38,6 +38,7 @@ public:
         double foundRadians = 0;
         double coherence = 0;
         double dominantHz = 60;
+        double lastAcceptedAngle = 0, lastAcceptedCoherence = 0;
         int validHits = 0;
         int detectedHits = 0;
         int autoAlignHits = 0;
@@ -45,6 +46,9 @@ public:
         std::int64_t lastOnset = -1;
         std::int64_t lastDecision = -1;
         std::int64_t lastDecidedOnset = -1;
+        bool alignmentValid = false;
+        bool alignmentRejected = false;
+        bool wideKick = false;
     };
 
     static constexpr double liveBodyStartMs = 3.5;
@@ -62,10 +66,11 @@ public:
     int getLatencySamples() const noexcept { return latency; }
     const Telemetry& getTelemetry() const noexcept { return telemetry; }
 
-    // Optional stereo kick is downmixed before detection and PDC. Null kick
-    // pointers mean silence, and alignedKick may be null. Bass can be in-place.
+    // Detection follows channel peak; alignment and summed audition use the
+    // stereo mid only. The optional delayed peak drives ducking even for L = -R.
+    // Null kick pointers mean silence, and bass can be in-place.
     void process(const float* const* bass, const float* kickLeft, const float* kickRight,
-                 float* const* output, float* alignedKick, int frames) noexcept;
+                 float* const* output, float* alignedKick, int frames, float* alignedKickPeak = nullptr) noexcept;
 
 private:
     struct Event
@@ -76,6 +81,7 @@ private:
         int hannOffset = 0;
         int hannWidth = 0;
         AnalyticPhaseEstimator::Accumulator sums;
+        double midEnergy = 0, sideEnergy = 0, rawCross = 0, rawBassEnergy = 0;
     };
     using LowPass = AnalyticPhaseEstimator::LowPass;
     using Sums = AnalyticPhaseEstimator::Accumulator;
@@ -84,12 +90,15 @@ private:
     int samples(double ms) const noexcept;
     void applyAngle() noexcept;
     void detect(double left, double right) noexcept;
-    void collect(double kick, double bassI, double bassQ) noexcept;
+    void collect(double kick, double side, double rawBass, double bassI, double bassQ) noexcept;
+    void schedulePerHit(std::int64_t onset, const Estimate& estimate) noexcept;
+    void renderPerHit() noexcept;
+    void applyPerHitEstimate(std::int64_t onset, const Estimate&) noexcept;
     void protectLightPolarity(const Event& event, Estimate& estimate) const noexcept;
     void accept(const Estimate& estimate, const Sums& sums) noexcept;
-    void follow(double kick, double bassI, double bassQ) noexcept;
+    void follow(double kick, double side, double rawBass, double bassI, double bassQ) noexcept;
     void processFrame(const float* const* bass, double left, double right,
-                      float* const* output, float* alignedKick, int frame) noexcept;
+                      float* const* output, float* alignedKick, float* alignedKickPeak, int frame) noexcept;
     double manualRadians() const noexcept;
     bool usesIir() const noexcept { return mode == LatencyMode::Live; }
 
@@ -102,14 +111,20 @@ private:
     EllipticHilbertIIR hilbertIir;
     SubTaperAllPassFIR studioTaper;
     LiveSubTaperAllPass liveTaper;
-    DualBranchCrossfader crossfader;
-    ClicklessBypass taperMix;
-    LowPass kickLow, bassLow, iLow, qLow;
+    DualBranchCrossfader crossfader, livePolarity;
+    ClicklessBypass taperMix, liveIirMix;
+    LowPass kickLow, sideLow, bassLow, iLow, qLow;
     Sums followSums, autoSums;
     std::array<Event, 8> pending {};
-    int eventCount = 0;
+    struct RenderEvent { std::int64_t onset, start; Estimate estimate; };
+    std::array<RenderEvent, 8> upcoming {};
+    int eventCount = 0, renderCount = 0, perHitHold = 0, prerollFade = 0, attackHold = 0;
+    RenderEvent protectedHit {-1, -1, {}};
+    std::int64_t correctionExpires = -1, lastRenderedOnset = -1;
+    bool learnedValid = false;
+    double followSideEnergy = 0, followRawCross = 0, followRawBassEnergy = 0;
     std::array<std::vector<float>, 2> bassDelay;
-    std::vector<double> kickDelay, kickLowDelay, bassHistory, kickHistory, orderedBass, orderedKick;
+    std::vector<double> kickDelay, kickPeakDelay, kickLowDelay, sideLowDelay, bassHistory, kickHistory, orderedBass, orderedKick;
     std::int64_t clock = 0, lastFollow = 0;
     double rate = 48000, learnedAngle = 0, followAlpha = 0, optimizeMs = 36;
     double bassAdvance = 0, renderedAdvance = 0;

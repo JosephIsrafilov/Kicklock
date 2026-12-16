@@ -1,4 +1,4 @@
-name: Build KickLock 2.2.0
+name: Build and validate KickLock
 
 on:
   push:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   windows-full:
-    name: Windows 2.2.0 release gates
+    name: Windows release gates
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -57,7 +57,7 @@ jobs:
           path: KickLock-Windows-VST3.zip
 
   macos-full:
-    name: macOS 2.2.0 release gates
+    name: macOS release gates
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -125,7 +125,7 @@ jobs:
             KickLock-Mac-AU.zip
 
   linux-full:
-    name: Linux x64 2.2.0 release gates
+    name: Linux x64 release gates
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -167,7 +167,10 @@ jobs:
       - name: Package and publish unsigned GitHub Release
         run: |
           set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           version="${TAG#v}"
+          grep -Fxq "project(KickLock VERSION ${version})" CMakeLists.txt
+          grep -Fxq "## [${version}]" CHANGELOG.md
           mkdir -p release-assets
           cp ci-artifacts/KickLock-Windows/KickLock-Windows-VST3.zip "release-assets/KickLock-${TAG}-windows-x64-vst3.zip"
           cp ci-artifacts/KickLock-Mac/KickLock-Mac-VST3.zip "release-assets/KickLock-${TAG}-macos-universal-vst3.zip"
@@ -192,6 +195,11 @@ jobs:
             in_section && /^## \[/ && index($0, "## [" ver "]") != 1 { exit }
             in_section { print }
           ' CHANGELOG.md >> release-notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists; not replacing it."
+            exit 0
+          fi
 
           gh release create "$TAG" release-assets/*.zip --verify-tag \
             --title "KickLock ${TAG} (unsigned)" \

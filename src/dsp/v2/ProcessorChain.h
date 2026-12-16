@@ -32,12 +32,17 @@ public:
     void bind(juce::AudioProcessorValueTreeState& state);
     void prepare(double rate, int channels);
     void stop() noexcept;
-    void beginBlock(double bpm, bool hostBypass, Manual manual) noexcept;
-    Frame process(const float* bass, float kick, bool sidechain) noexcept;
+    enum class Transport { Unknown, Stopped, Playing };
+    void beginBlock(double bpm, bool hostBypass, Manual manual, Transport transport) noexcept;
+    Transport transportState() const noexcept { return hostTransport.load(std::memory_order_acquire); }
+    bool latencyChangePending() const noexcept;
+    Frame process(const float* bass, float kickLeft, float kickRight, bool sidechain) noexcept;
     int latency() const noexcept { return activeLatency.load(std::memory_order_relaxed); }
     void syncHostLatency();
     void triggerAutoAlignOnce() noexcept { autoAlign.store(true, std::memory_order_release); }
     bool readScope(ScopeFrame& frame) noexcept { return scope.read(frame); }
+    bool readSpectrum(SpectrumFrame& frame) noexcept { return spectrum.read(frame); }
+    void setSpectrumEnabled(bool enable) noexcept { spectrumRequested.store(enable, std::memory_order_relaxed); }
 
 private:
     struct Allpass
@@ -71,7 +76,7 @@ private:
     double rate = 48000, tempo = 120, scopeClock = 0;
     int channels = 0, mode = 0, controlCountdown = 0, write = 0, manualWrite = 0;
     int hold = 0, seenHits = 0, onsetDelay = -1, pendingOnsetDelay = -1, scopeWrite = 0, captureWrite = 0;
-    int scopeTicks = 0, publishCountdown = 1, ticksSincePublish = 0, lastReportedLatency = -1;
+    int scopeTicks = 0, publishCountdown = 1, ticksSincePublish = 0;
     int latencyFadePos = 1, latencyFadeLen = 1;
     float configuredManualCrossover = 0, lastAllpassFreq = -1, lastRotatorQ = -1;
     bool forcedBypass = false, capturing = false, manualFiltersSeeded = false;
@@ -80,10 +85,17 @@ private:
     std::int64_t reportedDecision = -1;
     std::array<std::int64_t, 8> clashOnsets {};
     std::atomic<int> activeLatency {0};
+    std::atomic<int> advertisedMode {0}, activeMode {0};
+    std::atomic<Transport> hostTransport {Transport::Unknown};
     std::atomic<bool> autoAlign {false};
     std::array<ScopeSample, kScopeSamples> scopeRing {};
     ScopeFrame capture {};
     TripleBuffer<ScopeFrame> scope;
+    TripleBuffer<SpectrumFrame> spectrum;
+    SpectrumFrame spectrumCapture {};
+    std::atomic<bool> spectrumRequested {false};
+    bool captureSpectrum = false;
+    int spectrumWrite = 0, detectedHold = 0;
     using TaperBasis = SubTaperAllPassFIR::Basis;
     std::mutex timerMutex;
     juce::WaitableEvent taperChanged;

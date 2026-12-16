@@ -96,7 +96,7 @@ void AnalyticPhaseEstimator::transform(bool inverse) noexcept
 
 AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const double> kick,
     std::span<const double> bass, int first, int count, int hannOffset, int hannWidth,
-    bool wasInverted, Accumulator& sums) noexcept
+    bool wasInverted, Accumulator& sums, int attackStart, int attackCount) noexcept
 {
     sums = {};
     if (count < 2 || hannWidth < 2 || hannOffset < 0 || hannOffset > hannWidth - count
@@ -135,6 +135,29 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const
     auto result = evaluate(sums, wasInverted);
     if (!result.valid)
         return result;
+
+    if (attackStart >= 0 && attackCount > decimFactor
+        && attackStart + attackCount <= historySize && result.coherence >= 0.8)
+    {
+        // Compare the normal optimized angle with leaving the attack untouched.
+        // Use the same analytic reconstruction, but a separate 15 ms probe.
+        // Switch only for a material attack loss and a strongly supported body target.
+        double dry = 0, wet = 0;
+        const auto c = std::cos(result.radians), s = std::sin(result.radians);
+        for (int d = 0; d < kFftSize; ++d)
+        {
+            const int n = d * decimFactor + phaseOffset;
+            if (n < attackStart || n >= attackStart + attackCount)
+                continue;
+            const auto drySum = kick[n] + bass[n];
+            const auto wetSum = kick[n] + c * bass[n] - s * work[d].imag();
+            dry += drySum * drySum;
+            wet += wetSum * wetSum;
+        }
+        const double bodyDry = sums.kickEnergy + sums.bassEnergy + 2 * sums.c;
+        const double bodyWet = sums.kickEnergy + sums.bassEnergy + 2 * (c * sums.c + s * sums.s);
+        result.protectAttack = dry > 1e-6 && wet < 0.63 * dry && bodyWet > 1.25 * std::max(bodyDry, 1e-9);
+    }
 
     work.fill(Complex {});
     int outIdx = 0;

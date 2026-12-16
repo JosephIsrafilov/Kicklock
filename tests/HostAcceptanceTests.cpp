@@ -103,7 +103,7 @@ double settledMedianDistance (const std::vector<float>& a, const std::vector<flo
 
 bool installComponentState (juce::AudioPluginInstance& instance, int latency, int alignMode = 0,
                             float delayMs = 0.0f, float polarity = 0.0f, float duckMode = 1.0f,
-                            float duckAmount = 65.0f, float retriggerMs = 80.0f)
+                            float duckAmount = 65.0f, float retriggerMs = 80.0f, bool autoDuck = false)
 {
     juce::MemoryBlock state, componentState;
     instance.getStateInformation (state);
@@ -129,6 +129,7 @@ bool installComponentState (juce::AudioPluginInstance& instance, int latency, in
     set ("v2_latency_mode", (float) latency);
     set ("v2_duck_mode", duckMode);
     set ("v2_duck_amount", duckAmount);
+    set ("v2_duck_auto", autoDuck ? 1.0f : 0.0f);
     set ("v2_retrigger_ms", retriggerMs);
     set ("delay_ms", delayMs);
     set ("polarity_invert", polarity);
@@ -140,13 +141,14 @@ bool installComponentState (juce::AudioPluginInstance& instance, int latency, in
     instance.setStateInformation (hostEncoded.getData(), (int) hostEncoded.getSize());
     return true;
 }
-enum class HostedKickRoute { Sidechain, Silent, WrongChannel };
+enum class HostedKickRoute { Sidechain, Antiphase, Silent, WrongChannel };
 
 const char* routeName (HostedKickRoute route)
 {
     switch (route)
     {
         case HostedKickRoute::Sidechain: return "positive";
+        case HostedKickRoute::Antiphase: return "antiphase";
         case HostedKickRoute::Silent: return "silent";
         case HostedKickRoute::WrongChannel: return "wrong-channel";
     }
@@ -233,8 +235,11 @@ std::vector<float> process (juce::AudioPluginInstance& instance, const HostedSid
             const float bass = fixture.bass[(size_t) source];
             const float kick = fixture.kick[(size_t) source];
             audio.setSample (mainOffset, i, bass); audio.setSample (mainOffset + 1, i, bass);
-            if (route == HostedKickRoute::Sidechain)
-                audio.setSample (sidechainOffset, i, kick), audio.setSample (sidechainOffset + 1, i, kick);
+            if (route == HostedKickRoute::Sidechain || route == HostedKickRoute::Antiphase)
+            {
+                audio.setSample (sidechainOffset, i, kick);
+                audio.setSample (sidechainOffset + 1, i, route == HostedKickRoute::Antiphase ? -kick : kick);
+            }
             else if (route == HostedKickRoute::WrongChannel)
                 offBusKick.setSample (0, i, kick);
         }
@@ -273,7 +278,7 @@ public:
     void runTest() override
     {
         juce::ScopedJuceInitialiser_GUI gui;
-        beginTest ("Built VST3 discovery and 2.2.0 metadata");
+        beginTest ("Built VST3 discovery and project-version metadata");
         const juce::File bundle (KICKLOCK_HOST_VST3_PATH), module (KICKLOCK_HOST_VST3_MODULE);
         expect (bundle.isDirectory(), bundle.getFullPathName());
         expect (module.existsAsFile() && module.isAChildOf (bundle), module.getFullPathName());
@@ -289,7 +294,7 @@ public:
         const auto description = *found[0];
         expectEquals (description.name, juce::String ("KickLock"));
         expectEquals (description.manufacturerName, juce::String ("OpenSource"));
-        expectEquals (description.version, juce::String ("2.2.0"));
+        expectEquals (description.version, juce::String (JucePlugin_VersionString));
         expectEquals (description.pluginFormatName, juce::String ("VST3"));
         expect (! description.isInstrument && description.uniqueId != 0);
         const auto open = [&] () -> std::unique_ptr<juce::AudioPluginInstance>
@@ -337,6 +342,67 @@ public:
                     expectGreaterThan (AudioMetrics::peakAbs (audio), 0.05f);
                 }
 
+        beginTest ("Hosted Low-Only nulls at unity; Auto and wide stereo are deterministic");
+        auto tones = fixture;
+        for (const auto frequency : {50., 80., 140.})
+        {
+            for (std::size_t i = 0; i < tones.bass.size(); ++i)
+                tones.bass[i] = static_cast<float>(0.3 * std::sin(2.0 * juce::MathConstants<double>::pi
+                    * frequency * static_cast<double>(i) / fixture.sampleRate));
+            expect (installComponentState (*instance, 0, 2, 0, 0, 2, 1));
+            const auto lowAtUnity = process (*instance, tones, 256, HostedKickRoute::Silent);
+            expect (installComponentState (*instance, 0, 2, 0, 0, 0, 1));
+            const auto off = process (*instance, tones, 256, HostedKickRoute::Silent);
+            expect (lowAtUnity == off, "bit null; Hz=" + juce::String (frequency));
+        }
+        expect (installComponentState (*instance, 0, 0, 0, 0, 0, 70));
+        const auto wideWithDuckOff = process (*instance, fixture, 256, HostedKickRoute::Antiphase);
+        const auto wideDry = process (*instance, fixture, 256, HostedKickRoute::Silent);
+        expect (wideWithDuckOff == wideDry, "anti-phase kick must not invent a rotation");
+        expect (installComponentState (*instance, 0, 0, 0, 0, 0, 70, 80, true));
+        const auto wideAuto = process (*instance, fixture, 256, HostedKickRoute::Antiphase);
+        expect (AudioMetrics::allFinite (wideAuto));
+        expectGreaterThan (settledMedianDistance (wideAuto, wideDry, fixture, 4608), 1.0e-4);
+        expect (installComponentState (*instance, 0, 0, 0, 0, 2, 70));
+        const auto explicitLow = process (*instance, fixture, 256, HostedKickRoute::Antiphase);
+        expect (wideAuto == explicitLow, "no editor required for Auto = Low-Only");
+
+        beginTest ("A fast pitch dive keeps its click and still wins in the body");
+        auto pitchDive = fixture;
+        constexpr int start = 24000;
+        pitchDive.bass.resize (48000);
+        pitchDive.kick.assign (pitchDive.bass.size(), 0.0f);
+        pitchDive.eventSamples = {start};
+        const auto pi = juce::MathConstants<double>::pi;
+        for (int n = 0; n < (int) pitchDive.bass.size(); ++n)
+        {
+            pitchDive.bass[(std::size_t) n] = static_cast<float>(-0.3 * std::sin (2 * pi * 50 * n / 48000));
+            if (n >= start && n < start + 8640)
+            {
+                const auto seconds = (n - start) / 48000.0;
+                pitchDive.kick[(std::size_t) n] = static_cast<float>(0.3 * std::exp (-12 * seconds)
+                    * std::sin (2 * pi * (50 * seconds + 1.08 * (1 - std::exp (-seconds / 0.012)))));
+            }
+        }
+        expect (installComponentState (*instance, 0, 2, 0, 0, 0, 0));
+        const auto before = process (*instance, pitchDive, 128, HostedKickRoute::Sidechain);
+        expect (installComponentState (*instance, 0, 0, 0, 0, 0, 0));
+        const auto aligned = process (*instance, pitchDive, 128, HostedKickRoute::Sidechain);
+        const auto sumGain = [&] (int first, int last)
+        {
+            double dry = 0, wet = 0;
+            for (int n = start + first; n < start + last; ++n)
+            {
+                const auto i = (std::size_t) n;
+                const auto d = before[i + 4608] + pitchDive.kick[i];
+                const auto w = aligned[i + 4608] + pitchDive.kick[i];
+                dry += (double) d * d;
+                wet += (double) w * w;
+            }
+            return 10.0 * std::log10 (wet / dry);
+        };
+        expectWithinAbsoluteError (sumGain (0, 720), 0.0, 0.01, "first 15 ms stays dry");
+        expectGreaterThan (sumGain (720, 3120), 6.0, "body still recovers cancellation");
         beginTest ("Hosted v2 state survives destroy/recreate; truncated state is ignored");
         expect (installComponentState (*instance, 0));
         juce::MemoryBlock saved;

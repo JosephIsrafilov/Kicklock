@@ -35,6 +35,11 @@ public:
         }
         attachment.sendInitialUpdate();
     }
+    void setTooltipText(const juce::String& tip)
+    {
+        for (auto& button : buttons)
+            button.setTooltip(button.getButtonText() + ": " + tip);
+    }
     void resized() override
     {
         for (int i = 0; i < 3; ++i)
@@ -101,7 +106,7 @@ class KickLockAudioProcessorEditor::Surface final : public juce::Component
 public:
     Surface(KickLockAudioProcessorEditor& owner, KickLockAudioProcessor& p)
         : editor(owner), processor(p), align(p, "v2_align_mode", "Align", {"PER-HIT", "FOLLOW", "STATIC"}),
-          latency(p, "v2_latency_mode", "Latency", {"STUDIO 96ms", "SHORT 43ms", "LIVE 0ms"}),
+          latency(p, "v2_latency_mode", "Latency", {"STUDIO", "SHORT", "LIVE"}),
           rotation(p, "v2_rotation_mode", "Rotation", {"FULL", "SUB-TAPER", "LIGHT"}),
           scope(p, look), telemetry(p, look), tooltip(this, 430)
     {
@@ -109,13 +114,16 @@ public:
         setOpaque(true);
         setName("KickLock 2");
 
-        for (auto* part : std::initializer_list<juce::Component*>{&align, &latency, &rotation, &scope, &telemetry, &preset, &scale})
+        for (auto* part : std::initializer_list<juce::Component*>{&align, &latency, &rotation, &scope, &telemetry, &preset, &scale, &processingSummary})
             addAndMakeVisible(*part);
         for (auto* button : {&simpleBtn, &proBtn, &a, &b, &copy, &undo, &redo, &bypass, &theme, &advancedToggle})
         {
             button->setName(button->getButtonText());
             addAndMakeVisible(*button);
         }
+        processingSummary.setName("Active processing modes");
+        processingSummary.setJustificationType(juce::Justification::centredLeft);
+        processingSummary.setFont(font(10.5f, true));
         simpleBtn.setTooltip("Minimal one-glance phase locking view");
         proBtn.setTooltip("Full studio view with modes, Clash Map, and expert controls");
         simpleBtn.onClick = [this] { setProView(false); };
@@ -125,8 +133,8 @@ public:
         b.onClick = [this] { selectSlot(1); };
         copy.onClick = [this] { processor.copyActiveCompareSlotToOther(); };
         copy.setTooltip("Copy all current parameters to the other comparison slot");
-        undo.onClick = [this] { suppressSmartDuck = true; processor.undo(); suppressSmartDuck = false; updateUtilities(); };
-        redo.onClick = [this] { suppressSmartDuck = true; processor.redo(); suppressSmartDuck = false; updateUtilities(); };
+        undo.onClick = [this] { processor.undo(); updateUtilities(); };
+        redo.onClick = [this] { processor.redo(); updateUtilities(); };
         bypass.setClickingTogglesState(true);
         bypassAttachment = std::make_unique<APVTS::ButtonAttachment>(p.apvts, "v2_bypass", bypass);
         theme.setTooltip("Switch dark / light appearance");
@@ -140,11 +148,7 @@ public:
         for (int i = 0; i < p.getNumPrograms(); ++i) preset.addItem(p.getProgramName(i), i + 1);
         preset.onChange = [this] {
             if (preset.getSelectedItemIndex() >= 0)
-            {
-                suppressSmartDuck = true;
                 processor.setCurrentProgram(preset.getSelectedItemIndex());
-                suppressSmartDuck = false;
-            }
             updateUtilities();
         };
 
@@ -171,29 +175,21 @@ public:
             addAndMakeVisible(*mainDials[i]);
         }
 
-        // Smart 1-knob Duck in SIMPLE mode: turning Duck up from Off engages Low-Only immediately.
-        mainDials[3]->slider.onValueChange = [this] {
-            if (suppressSmartDuck || isPro)
-                return;
-            if (mainDials[3]->slider.getValue() > 0.5)
-            {
-                auto* modeParam = processor.apvts.getParameter("v2_duck_mode");
-                if (modeParam != nullptr && kicklock::v2::detail::choiceIndex(
-                        processor.apvts.getRawParameterValue("v2_duck_mode")->load(std::memory_order_relaxed), 2) == 0)
-                {
-                    modeParam->beginChangeGesture();
-                    modeParam->setValueNotifyingHost(modeParam->convertTo0to1(2.0f));
-                    modeParam->endChangeGesture();
-                }
-            }
-        };
-
+        mainDials[1]->slider.setTooltip("Set where the bass takes over from the kick. You can also drag the marker in the scope.");
         attachChoice(*this, optimizeSync, "v2_optimize_at_sync", "Optimize Sync");
         attachChoice(*this, retriggerSync, "v2_retrigger_sync", "ReTrigger Sync");
         attachChoice(*this, duckMode, "v2_duck_mode", "Duck Mode");
+        attachButton(*this, autoDuck, "v2_duck_auto");
+        autoDuck.setTooltip("Use Low-Only when Duck Amount is raised and Mode is Off. "
+                            "Explicit Full or Low-Only takes priority; disable Auto for explicit Off.");
         attachButton(*this, subMono, "v2_sub_mono_enable");
         simplePeakGuard.setName("Simple Peak Guard");
-        simplePeakGuard.setTooltip("Soft-limit Kick + Bass peaks to prevent +6 dB clipping");
+        const auto guardHint = "Softens monitored kick + bass sample peaks by reducing bass only. "
+                               "Does not limit the kick or guarantee true-peak headroom.";
+        simplePeakGuard.setTooltip(guardHint);
+        peakGuard.setTooltip(guardHint);
+        latency.setTooltipText("PDC changes apply with transport stopped. Live reports zero processing delay. "
+                               "Per-Hit estimates roughly 14–30 ms after onset; Follow tracks overlap and updates when confident.");
         attachButton(*this, simplePeakGuard, "v2_peak_guard");
 
         constexpr const char* advancedIds[] {"v2_manual_phase_deg", "delay_ms", "allpass_freq", "rotatorQ",
@@ -206,6 +202,8 @@ public:
             moreDials[i] = std::make_unique<Dial>(p.apvts, advancedIds[i], advancedNames[i], advancedUnits[i], false);
             advanced.addAndMakeVisible(*moreDials[i]);
         }
+        moreDials[1]->slider.setTooltip("Positive values delay the bass. Negative values advance it only within available lookahead: "
+                                       "Live cannot advance, Short advances only with Sub-Taper, and Studio Sub-Taper uses reduced headroom.");
         attachButton(advanced, polarity, "polarity_invert");
         attachButton(advanced, phaseFilter, "allpass_enable");
         attachButton(advanced, crossover, "crossover_enable");
@@ -244,6 +242,7 @@ public:
             widget->setVisible(isPro);
 
         simplePeakGuard.setVisible(!isPro);
+        autoDuck.setVisible(true);
         advanced.setVisible(isPro && expanded);
         mainDials[3]->setTitleText(isPro ? "Duck Amount" : "Duck", 12.5f);
         for (int i = 0; i < 4; ++i)
@@ -311,10 +310,11 @@ public:
         const int alignIdx = kicklock::v2::detail::choiceIndex(raw("v2_align_mode"), 2);
         const int rotIdx = kicklock::v2::detail::choiceIndex(raw("v2_rotation_mode"), 2);
         const int duckIdx = kicklock::v2::detail::choiceIndex(raw("v2_duck_mode"), 2);
+        const bool autoDucking = raw("v2_duck_auto") > 0.5f && duckIdx == 0;
         const bool monoOn = raw("v2_sub_mono_enable") > 0.5f;
         const bool apOn = raw("allpass_enable") > 0.5f;
         const bool xoverOn = raw("crossover_enable") > 0.5f;
-        const bool triggerActive = (!isPro) || (alignIdx != 2) || lastAutoAlignActive;
+        const bool triggerActive = (alignIdx != 2) || lastAutoAlignActive;
         constexpr float dim = 0.42f;
 
         mainDials[0]->setAlpha(triggerActive ? 1.0f : dim);
@@ -323,7 +323,7 @@ public:
         optimizeSync.setAlpha(triggerActive ? 1.0f : dim);
         retriggerSync.setAlpha(triggerActive ? 1.0f : dim);
 
-        mainDials[3]->setAlpha((!isPro || duckIdx != 0) ? 1.0f : dim);
+        mainDials[3]->setAlpha((duckIdx != 0 || autoDucking) ? 1.0f : dim);
         mainDials[4]->setAlpha(monoOn ? 1.0f : dim);
 
         moreDials[2]->setAlpha(apOn ? 1.0f : dim);     // Filter Freq
@@ -331,8 +331,41 @@ public:
         stages.setAlpha(apOn ? 1.0f : dim);
         moreDials[4]->setAlpha(xoverOn ? 1.0f : dim);  // Crossover Freq
         moreDials[5]->setAlpha(rotIdx == 1 ? 1.0f : dim); // Sub-Taper Freq
-        moreDials[6]->setAlpha(duckIdx == 2 ? 1.0f : dim); // Duck Crossover
-        moreDials[7]->setAlpha(duckIdx != 0 ? 1.0f : dim); // Duck Release
+        moreDials[6]->setAlpha((duckIdx == 2 || autoDucking) ? 1.0f : dim); // Duck Crossover
+        moreDials[7]->setAlpha((duckIdx != 0 || autoDucking) ? 1.0f : dim); // Duck Release
+
+        const int activeLatency = lastLatencyMode >= 0 ? lastLatencyMode
+            : kicklock::v2::detail::choiceIndex(raw("v2_latency_mode"), 2);
+        constexpr std::array alignNames {"Per-Hit", "Follow", "Static"};
+        constexpr std::array latencyNames {"Studio", "Short", "Live"};
+        constexpr std::array rotationNames {"Full", "Sub-Taper", "Light"};
+        constexpr std::array duckNames {"Off", "Full", "Low-Only"};
+        const bool pending = processor.isLatencyChangePending();
+        const double sampleRate = processor.getSampleRate();
+        const int pdc = lastLatencyMode >= 0 ? lastLatencySamples : processor.getV2LatencySamples();
+        const auto latencyLabel = sampleRate > 0.0 ? juce::String(latencyNames[size_t(activeLatency)]) + " "
+            + juce::String(pdc * 1000.0 / sampleRate, pdc == 0 ? 0 : 1) + " ms PDC"
+            : juce::String(latencyNames[size_t(activeLatency)]);
+        juce::String status = juce::String(alignNames[size_t(alignIdx)]) + "  /  " + latencyLabel
+            + "  /  " + rotationNames[size_t(rotIdx)] + "  /  Duck "
+            + (autoDucking ? (raw("v2_duck_amount") > 0.f ? "Auto (Low-Only)" : "Auto") : duckNames[size_t(duckIdx)]);
+        if (pending)
+        {
+            const char* pendingHint = !processor.isTransportStateKnown() ? "Reload plug-in to apply latency"
+                : processor.isTransportPlaying() ? "Stop transport to apply latency" : "Latency applies on next audio block";
+            status += juce::String("  /  ") + pendingHint;
+        }
+        const char* liveHint = activeLatency != 2 ? "" : alignIdx == 0 ? "Per-Hit estimates roughly 14–30 ms after onset"
+            : alignIdx == 1 ? "Follow tracks overlap and updates when confident" : "";
+        const auto proStatus = pending ? status
+            : *liveHint != '\0' ? latencyLabel + "  /  " + liveHint : latencyLabel;
+        if (!pending && *liveHint != '\0') status += juce::String("  /  ") + liveHint;
+        const auto nextSummary = isPro ? proStatus : status;
+        if (processingSummary.getText() != nextSummary)
+        {
+            processingSummary.setText(nextSummary, juce::dontSendNotification);
+            processingSummary.setTooltip(nextSummary);
+        }
 
         moreDials[0]->slider.setTooltip(alignIdx == 2
             ? "Main manual phase rotation angle"
@@ -352,6 +385,8 @@ public:
             triggerPulse = 1.0f;
         }
         lastAutoAlignActive = frame.autoAlignOnceActive;
+        lastLatencyMode = std::clamp(frame.latencyMode, 0, 2);
+        lastLatencySamples = frame.latencySamples;
         scope.setTriggerPulse(triggerPulse);
         scope.setFrame(frame);
         telemetry.setFrame(frame);
@@ -453,11 +488,13 @@ public:
             bypass.setBounds(466, 23, 68, 22);
             theme.setBounds(540, 23, 58, 22);
             scale.setBounds(604, 23, 74, 22);
-            scope.setBounds(12, 66, 676, 268);
+            processingSummary.setBounds(25, 57, 650, 17);
+            scope.setBounds(12, 75, 676, 259);
             for (int i = 0; i < 3; ++i)
                 mainDials[size_t(i)]->setBounds(28 + i * 169, 353, 134, 92);
             mainDials[3]->setBounds(535, 349, 134, 82);
-            simplePeakGuard.setBounds(550, 433, 104, 19);
+            autoDuck.setBounds(534, 433, 47, 19);
+            simplePeakGuard.setBounds(585, 433, 93, 19);
             return;
         }
 
@@ -473,13 +510,16 @@ public:
             widget->setBounds(x, 47, w, 20);
             x += w + 5;
         }
-        scope.setBounds(12, 79, 896, 326);
+        processingSummary.setBounds(25, 70, 865, 14);
+        scope.setBounds(12, 86, 896, 319);
         telemetry.setBounds(12, 410, 896, 44);
         for (size_t i = 0; i < mainDials.size(); ++i)
             mainDials[i]->setBounds(28 + int(i) * 141, 465, 106, 77);
         for (auto [component, column] : std::initializer_list<std::pair<juce::Component*, int>>{
-                {&optimizeSync, 1}, {&retriggerSync, 2}, {&duckMode, 3}, {&subMono, 4}})
+                {&optimizeSync, 1}, {&retriggerSync, 2}, {&subMono, 4}})
             component->setBounds(43 + column * 141, 544, 76, 19);
+        duckMode.setBounds(443, 544, 76, 19);
+        autoDuck.setBounds(523, 544, 41, 19);
         advancedToggle.setBounds(734, 496, 154, 26);
         advanced.setBounds(12, 576, 896, 122);
         for (size_t i = 0; i < moreDials.size(); ++i)
@@ -493,13 +533,11 @@ public:
         advancedAuto.setBounds(750, 86, 132, 23);
     }
 
-    void updateStatus() { telemetry.updateStatus(); }
+    void updateStatus() { telemetry.updateStatus(); scope.updateSpectrum(); }
 private:
     void selectSlot(int slot)
     {
-        suppressSmartDuck = true;
         processor.selectCompareSlot(slot);
-        suppressSmartDuck = false;
         updateUtilities();
     }
     void setAdvanced(bool on)
@@ -530,11 +568,12 @@ private:
     ScopeView scope;
     TelemetryStrip telemetry;
     juce::Component advanced;
+    juce::Label processingSummary;
     juce::ComboBox preset, scale, optimizeSync, retriggerSync, duckMode, stages, listen;
     juce::TextButton simpleBtn {"SIMPLE"}, proBtn {"PRO"}, a {"A"}, b {"B"}, copy {"Copy"}, undo {"Undo"}, redo {"Redo"},
-        bypass {"Bypass"}, theme {"Dark"}, advancedToggle {"Manual / Advanced  v"}, simplePeakGuard {"Peak Guard"},
-        subMono {"Sub Mono"}, polarity {"Polarity"}, phaseFilter {"Phase Filter"}, crossover {"Crossover"},
-        peakGuard {"Peak Guard"}, advancedAuto {"Auto Align Once"};
+        bypass {"Bypass"}, theme {"Dark"}, advancedToggle {"Manual / Advanced  v"}, simplePeakGuard {"Sample Guard"},
+        autoDuck {"Auto"}, subMono {"Sub Mono"}, polarity {"Polarity"}, phaseFilter {"Phase Filter"}, crossover {"Crossover"},
+        peakGuard {"Sample Guard"}, advancedAuto {"Auto Align Once"};
     std::array<std::unique_ptr<Dial>, 5> mainDials;
     std::array<std::unique_ptr<Dial>, 8> moreDials;
     std::unique_ptr<APVTS::ButtonAttachment> bypassAttachment;
@@ -542,8 +581,9 @@ private:
     std::vector<std::unique_ptr<APVTS::ButtonAttachment>> buttonAttachments;
     std::unique_ptr<juce::ParameterAttachment> autoVisibility;
     juce::TooltipWindow tooltip;
-    bool isLight = false, isPro = false, expanded = false, suppressSmartDuck = false, triggerSeeded = false;
+    bool isLight = false, isPro = false, expanded = false, triggerSeeded = false;
     bool lastAutoAlignActive = false;
+    int lastLatencyMode = -1, lastLatencySamples = 0;
     std::uint32_t lastTriggerSeq = 0;
     float triggerPulse = 0.0f;
     float renderScale = 0;

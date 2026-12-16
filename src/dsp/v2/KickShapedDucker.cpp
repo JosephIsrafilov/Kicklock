@@ -6,7 +6,12 @@ namespace kicklock::v2
 void KickShapedDucker::prepare(double sampleRate, int channels)
 {
     rate = sampleRate;
-    crossover.prepare({rate, 1, static_cast<juce::uint32>(channels)});
+    juce::ignoreUnused(channels);
+    lowpass = {};
+    frequency = 0;
+    amount.reset(rate, 0.005);
+    amount.setCurrentAndTargetValue(0);
+    gain = 1;
     dry.prepare(rate);
     dry.reset(true);
     lowOnly.prepare(rate);
@@ -18,14 +23,15 @@ void KickShapedDucker::prepare(double sampleRate, int channels)
 }
 void KickShapedDucker::setParameters(DuckMode mode, double depth, double hz, double ms) noexcept
 {
-    amount = std::clamp(depth, 0.0, 1.0);
+    amount.setTargetValue(std::clamp(depth, 0.0, 1.0));
     dry.setBypassed(mode == DuckMode::Off);
     lowOnly.setBypassed(mode == DuckMode::LowOnly);
     hz = std::clamp(hz, 80.0, 300.0);
     if (std::abs(frequency - hz) > 1.0e-6)
     {
         frequency = hz;
-        crossover.setCutoffFrequency(std::min(frequency, rate * 0.45));
+        const double g = std::tan(detail::pi * std::min(frequency / rate, 0.45));
+        coefficient = g / (1 + g);
     }
     ms = std::clamp(ms, 20.0, 300.0);
     if (std::abs(releaseMs - ms) > 1.0e-6 || release <= 0)
@@ -35,6 +41,14 @@ void KickShapedDucker::setParameters(DuckMode mode, double depth, double hz, dou
         release = -std::expm1(std::log(0.01) / (0.001 * rate * releaseMs));
     }
 }
+double KickShapedDucker::Lowpass::tick(double x, double g) noexcept
+{
+    const double y = previousOutput + g * (x + previousInput - 2 * previousOutput);
+    previousInput = x;
+    previousOutput = y;
+    return y;
+}
+
 void KickShapedDucker::process(float* bass, int channels, float kick) noexcept
 {
     // Auto-normalize the kick envelope against its recent peak (~1.8 s release,
@@ -47,16 +61,20 @@ void KickShapedDucker::process(float* bass, int channels, float kick) noexcept
 
     const float dryMix = dry.nextMix();
     const float lowMix = lowOnly.nextMix();
-    const double wetGain = 1.0 - amount * normEnv;
-    gain = static_cast<float>(std::lerp(wetGain, 1.0, double(dryMix)));
+    const double reduction = amount.getNextValue() * normEnv * (1 - dryMix);
+    gain = static_cast<float>(1 - reduction);
+    // Two first-order shelves, each attenuating only the lowpass delta.
+    // Their product reaches 1 - reduction at DC, 1 at Nyquist, and never
+    // boosts steady-state magnitude (subtracting an LR4 lowpass would boost
+    // around its phase reversal). Use the same warm path through transitions.
+    const double stage = reduction / (1 + std::sqrt(1 - reduction));
     for (int ch = 0; ch < channels; ++ch)
     {
         const double x = bass[ch];
-        double lo = 0, hi = 0;
-        crossover.processSample(ch, x, lo, hi);
-        if (dryMix < 1 && amount > 0)
-            bass[ch] = static_cast<float>(std::lerp(
-                std::lerp(wetGain * x, wetGain * lo + hi, double(lowMix)), x, double(dryMix)));
+        const double lo1 = lowpass[ch][0].tick(x, coefficient);
+        const double lo2 = lowpass[ch][1].tick(x - stage * lo1, coefficient);
+        if (reduction > 0)
+            bass[ch] = static_cast<float>(x - std::lerp(reduction * x, stage * (lo1 + lo2), double(lowMix)));
     }
 }
 }

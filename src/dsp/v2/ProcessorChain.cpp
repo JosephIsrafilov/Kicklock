@@ -86,8 +86,10 @@ void ProcessorChain::prepare(double sampleRate, int count)
     smoothCrossoverFreq.reset(rate, 0.012);
     latencyFadeLen = detail::fadeLength(rate, 9.0);
     latencyFadePos = latencyFadeLen;
-    lastReportedLatency = -1;
     mode = choiceIndex(controls[Latency], 2);
+    advertisedMode.store(mode, std::memory_order_relaxed);
+    activeMode.store(mode, std::memory_order_relaxed);
+    hostTransport.store(Transport::Unknown, std::memory_order_relaxed);
     activeLatency.store(engines[mode].getLatencySamples(), std::memory_order_release);
     autoAlign.store(false, std::memory_order_relaxed);
     write = manualWrite = hold = seenHits = scopeWrite = captureWrite = scopeTicks = ticksSincePublish = 0;
@@ -100,21 +102,36 @@ void ProcessorChain::prepare(double sampleRate, int count)
     clashOnsets.fill(-1);
     scopeRing = {};
     scopeClock = 0;
+    spectrumCapture.sampleRate = rate;
+    spectrumWrite = detectedHold = 0;
     capturing = false;
     controlCountdown = 0;
     startThread();
-    syncHostLatency();
+    processor.setLatencySamples(latency());
     startTimerHz(50);
 }
 
 void ProcessorChain::syncHostLatency()
 {
-    const int next = latency();
-    if (next != lastReportedLatency)
-    {
-        lastReportedLatency = next;
-        processor.setLatencySamples(next);
-    }
+    // Never notify the host from the audio callback. With no transport data
+    // there is no safe live switch: prepare() applies the stored selection.
+    if (transportState() != Transport::Stopped)
+        return;
+
+    const int nextMode = choiceIndex(parameters[Latency]->load(std::memory_order_relaxed), 2);
+    if (nextMode == advertisedMode.load(std::memory_order_relaxed))
+        return;
+
+    const int nextLatency = engines[nextMode].getLatencySamples();
+    processor.setLatencySamples(nextLatency);
+    advertisedMode.store(nextMode, std::memory_order_release);
+}
+
+bool ProcessorChain::latencyChangePending() const noexcept
+{
+    const int requested = choiceIndex(parameters[Latency]->load(std::memory_order_relaxed), 2);
+    return requested != advertisedMode.load(std::memory_order_acquire)
+        || requested != activeMode.load(std::memory_order_acquire);
 }
 
 void ProcessorChain::timerCallback()
@@ -158,9 +175,13 @@ double ProcessorChain::Allpass::tick(double x, const std::array<double, 5>& c) n
     return y;
 }
 
-void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual) noexcept
+void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual, Transport transport) noexcept
 {
+    hostTransport.store(transport, std::memory_order_release);
     tempo = bpm;
+    captureSpectrum = spectrumRequested.load(std::memory_order_relaxed);
+    if (!captureSpectrum)
+        spectrumWrite = 0;
     forcedBypass = hostBypass;
     overrides = manual;
     if (retiredTaper.load(std::memory_order_acquire) == nullptr)
@@ -169,12 +190,15 @@ void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual) noex
             engines[0].transitionTaperBasis(*basis);
             retiredTaper.store(basis, std::memory_order_release);
         }
-    const int nextMode = choiceIndex(parameters[Latency]->load(std::memory_order_relaxed), 2);
+    // An already advertised mode is consumed on the next callback, which
+    // may be the first resumed block if the host suspends callbacks at rest.
+    const int nextMode = advertisedMode.load(std::memory_order_acquire);
     if (mode != nextMode)
     {
         mode = nextMode;
         engines[mode].reset();
         activeLatency.store(engines[mode].getLatencySamples(), std::memory_order_release);
+        activeMode.store(mode, std::memory_order_release);
         for (auto* bank : {&manualLines, &advanceLines})
             for (auto& line : *bank)
                 std::fill(line.begin(), line.end(), 0);
@@ -187,7 +211,7 @@ void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual) noex
     }
     for (std::size_t i = 0; i < controls.size(); ++i)
         smoothed[i].setTargetValue(parameters[i]->load(std::memory_order_relaxed));
-    for (auto p : {Align, Latency, Rotation, OptimizeSync, RetriggerSync, Duck, Mono, Guard, Listen, Bypass})
+    for (auto p : {Align, Latency, Rotation, OptimizeSync, RetriggerSync, Duck, Mono, Guard, Listen, Bypass, DuckAuto})
         controls[p] = smoothed[p].getTargetValue();
 
     bypass.setBypassed(forcedBypass || controls[Bypass] > 0.5f);
@@ -227,7 +251,9 @@ void ProcessorChain::updateControls() noexcept
     engine.setSettings(settings);
     if (autoAlign.exchange(false, std::memory_order_acq_rel))
         engine.triggerAutoAlignOnce();
-    ducker.setParameters(static_cast<KickShapedDucker::DuckMode>(choiceIndex(controls[Duck], 2)), controls[Amount] / 100,
+    const int duckMode = choiceIndex(controls[Duck], 2);
+    const int effectiveDuckMode = duckMode == 0 && controls[DuckAuto] > 0.5f ? 2 : duckMode;
+    ducker.setParameters(static_cast<KickShapedDucker::DuckMode>(effectiveDuckMode), controls[Amount] / 100,
                          controls[DuckFrequency], controls[Release]);
     mono.setParameters(controls[Mono] > 0.5f, controls[MonoFrequency]);
 
@@ -253,7 +279,7 @@ void ProcessorChain::updateControls() noexcept
     }
 }
 
-ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, bool sidechain) noexcept
+ProcessorChain::Frame ProcessorChain::process(const float* bass, float kickLeft, float kickRight, bool sidechain) noexcept
 {
     for (auto p : {Threshold, Optimize, Retrigger, Phase, Taper, Amount, DuckFrequency, Release, MonoFrequency})
         controls[p] = smoothed[p].getNextValue();
@@ -272,9 +298,10 @@ ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, boo
     Frame result;
     const float* in[] {&bass[0], &bass[1]};
     float* out[] {&result.bass[0], &result.bass[1]};
-    engine.process(in, &kick, nullptr, out, &result.kick, 1);
+    float kickPeak = 0;
+    engine.process(in, &kickLeft, &kickRight, out, &result.kick, 1, &kickPeak);
 
-    if (sidechain && std::abs(kick) > 0.0001f)
+    if (sidechain && std::max(std::abs(kickLeft), std::abs(kickRight)) > 0.0001f)
         hold = static_cast<int>(rate * 0.25);
     else if (hold > 0)
         --hold;
@@ -327,7 +354,7 @@ ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, boo
     write = (write + 1) % capacity;
     manualWrite = (manualWrite + 1) % manualCapacity;
 
-    ducker.process(result.bass.data(), channels, result.kick);
+    ducker.process(result.bass.data(), channels, kickPeak);
     mono.process(result.bass.data(), channels);
     peak.process(result.bass.data(), dry.data(), channels, result.kick, controls[Guard] > 0.5f);
     const float dryMix = bypass.nextMix();
@@ -345,6 +372,18 @@ ProcessorChain::Frame ProcessorChain::process(const float* bass, float kick, boo
         result.bass[ch] = ClicklessBypass::process(result.bass[ch], dry[ch], dryMix);
     }
     result.processed = ClicklessBypass::process(result.processed, result.dry, dryMix);
+    if (captureSpectrum)
+    {
+        const auto slot = static_cast<std::size_t>(spectrumWrite++);
+        spectrumCapture.kick[slot] = result.kick;
+        spectrumCapture.bassPre[slot] = result.dry;
+        spectrumCapture.bassPost[slot] = result.processed;
+        if (spectrumWrite == kSpectrumSamples)
+        {
+            spectrum.publish(spectrumCapture);
+            spectrumWrite = 0;
+        }
+    }
     storeScope({result.kick, result.dry, result.processed, ducker.getDuckGain()}, result.present);
     return result;
 }
@@ -356,6 +395,7 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
     if (telemetry.detectedHits != seenHits)
     {
         seenHits = telemetry.detectedHits;
+        detectedHold = static_cast<int>(rate * 0.25);
         ++triggerSeq;
         const auto slot = hitSequence % capture.clashMap.size();
         clashOnsets[slot] = telemetry.lastOnset;
@@ -365,6 +405,8 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
         else
             pendingOnsetDelay = latency();
     }
+    if (detectedHold > 0)
+        --detectedHold;
     if (telemetry.lastDecision != reportedDecision)
     {
         reportedDecision = telemetry.lastDecision;
@@ -372,8 +414,8 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
             if (clashOnsets[slot] >= 0 && clashOnsets[slot] == telemetry.lastDecidedOnset)
             {
                 auto& hit = capture.clashMap[slot];
-                hit.coherence = static_cast<float>(std::clamp(telemetry.coherence, 0.0, 1.0));
-                hit.thetaDeg = static_cast<float>(telemetry.angleRadians * 180 / detail::pi);
+                hit.coherence = static_cast<float>(std::clamp(telemetry.lastAcceptedCoherence, 0.0, 1.0));
+                hit.thetaDeg = static_cast<float>(telemetry.lastAcceptedAngle * 180 / detail::pi);
                 hit.valid = true;
             }
     }
@@ -473,6 +515,10 @@ void ProcessorChain::publishScope(bool present, bool triggerLocked) noexcept
     capture.windowMs = 115;
     capture.triggerLocked = triggerLocked;
     capture.sidechainPresent = present;
+    capture.sidechainDetected = detectedHold > 0 && present;
+    capture.alignmentValid = capture.sidechainDetected && telemetry.alignmentValid;
+    capture.alignmentRejected = capture.sidechainDetected && telemetry.alignmentRejected;
+    capture.wideKick = capture.sidechainDetected && telemetry.wideKick;
     capture.bypassed = forcedBypass || controls[Bypass] > 0.5f;
     capture.overZeroDb = peak.overZeroDb();
     capture.autoAlignOnceActive = telemetry.autoAlign == PhaseAlignmentEngine::AutoAlignStatus::Collecting;

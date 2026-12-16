@@ -5,7 +5,7 @@ namespace kicklock::v2
 class ClicklessBypass
 {
 public:
-    void prepare(double rate) noexcept;
+    void prepare(double rate, double fadeMs = 10) noexcept;
     void setBypassed(bool bypassed) noexcept;
     void reset(bool bypassed = false) noexcept;
     float nextMix() noexcept;

@@ -1,7 +1,7 @@
-# KickLock 2.2.0 Architecture
+# KickLock 2.3.0 Architecture
 
 KickLock aligns the phase of a bass track against a sidechained kick in real time.
-Version 2.2.0 is a pure KickLock 2 codebase with no v0.4.0 compatibility layer,
+Version 2.3.0 is a pure KickLock 2 codebase with no v0.4.0 compatibility layer,
 legacy analysis threads, or legacy parameter groups.
 
 ## Signal Flow
@@ -14,7 +14,7 @@ Sidechain (Optional Kick)    ──► [KickOnsetDetector] ──► [AnalyticPh
                                            [PhaseAlignmentEngine × 3 Latency Modes]
                                            • STUDIO (96 ms linear-phase FIR)
                                            • SHORT (~43 ms @ 48 kHz partitioned)
-                                           • LIVE (0 ms elliptic IIR)
+                                           • LIVE (0 ms; IIR only for active Full rotation)
                                                                 │
                                                                 ▼
                                [Rotation: FULL / SUB-TAPER / LIGHT] ──► [DualBranchCrossfader]
@@ -37,24 +37,40 @@ Sidechain (Optional Kick)    ──► [KickOnsetDetector] ──► [AnalyticPh
   concentrated below `v2_sub_taper_freq`, and `LIGHT` toggles polarity.
 - **Windowing:** `STUDIO` centers on `Optimize At`; `SHORT` is clamped to its causal
   maximum (`32 ms`); `LIVE` aligns over `[3.5 ms .. clamp(optimizeMs, 14, 30) ms]` with
-  an 8 ms fade.
+  a short fade; zero PDC is not instantaneous acquisition. In Per-Hit,
+  lookahead estimates are scheduled against their own delayed hits; a rejected
+  hit restores the manual/neutral baseline, and the correction expires 180 ms
+  after the rendered onset. In Studio Full with no manual offset, if the same
+  estimate would lower the early kick+bass sum by over 2 dB but improve the
+  analyzed body, the first 15 ms are protected and rotation fades in after
+  the attack. The original signal is the neutral Live path;
+  Live Light acts on its polarity, without the elliptic IIR phase coloration.
 - **Onset detection:** `KickOnsetDetector` tracks fast/slow envelopes with cached
   threshold and retrigger coefficients (`fast >= thr && (fast > 1.35 * slow || slow < 0.5 * thr)`).
+  Detection and ducking use the stereo channel peak; phase and summed monitoring
+  use Mid. A Side-dominant low-end reference is rejected instead of guessing a
+  channel. A hard-panned kick still has usable Mid.
 - **Post-processing:** `KickShapedDucker` auto-normalizes the sidechain envelope against
   a tracked peak (`-24 dBFS` floor, ~1.8 s release) so ducking percentage responds
-  consistently across kick levels. `SubMonoProcessor` collapses lows to mono, and
-  `PeakMonitorAndGuard` provides stereo-linked limiting and ~350 ms decayed peak telemetry.
-- **Mode switching:** `ProcessorChain` caches reported host latency (updating only on
-  change) and applies a 9 ms raised-cosine fade-in when switching latency modes.
+  consistently across kick levels. Low-Only uses two parallel low-pass deltas
+  forming a shelving response: a bit-transparent dry signal at unity, no
+  steady-state crossover boost, and a smoothed correction under automation.
+  `SubMonoProcessor` collapses lows to mono. `PeakMonitorAndGuard` offers linked
+  bass-only sample-peak reduction against mono kick + bass, not true-peak limiting.
+- **Mode switching:** A requested latency change is deferred while playing.
+  When the host provides a stopped processing callback, the message thread
+  advertises the requested latency, then the audio engine adopts that mode at a
+  block boundary with a 9 ms fade-in. Allow PDC to settle before resuming.
+  Without a stopped update, the choice is applied at the next prepare.
 
 ## Parameters & State
 
-`KickLockAudioProcessor` exposes 27 APVTS parameters (no legacy compatibility group):
+`KickLockAudioProcessor` exposes 28 APVTS parameters (no legacy compatibility group):
 
-- **19 `v2_*` parameters** (`src/dsp/v2/FactoryPresets.cpp`):
+- **20 `v2_*` parameters** (`src/dsp/v2/FactoryPresets.cpp`):
   `v2_align_mode`, `v2_latency_mode`, `v2_rotation_mode`, `v2_threshold_db`,
   `v2_optimize_at_ms`, `v2_optimize_at_sync`, `v2_retrigger_ms`, `v2_retrigger_sync`,
-  `v2_manual_phase_deg`, `v2_sub_taper_freq`, `v2_duck_mode`, `v2_duck_amount`,
+  `v2_manual_phase_deg`, `v2_sub_taper_freq`, `v2_duck_mode`, `v2_duck_amount`, `v2_duck_auto`,
   `v2_duck_crossover`, `v2_duck_release_ms`, `v2_sub_mono_enable`, `v2_sub_mono_freq`,
   `v2_peak_guard`, `v2_listen_mode`, `v2_bypass`.
 - **8 manual/expert parameters** (`src/PluginProcessor.cpp`):
@@ -68,20 +84,26 @@ slots, Undo/Redo, and UI preferences (`uiViewMode`, `uiTheme`, `uiScale`, `negat
 
 Serialized state uses `stateVersion = 2`. `setStateInformation` fails closed on empty or
 truncated headers, unknown root tags, or unsupported versions, and sanitizes all numeric
-fields (NaN/Inf/out-of-range) into valid bounds.
+fields (NaN/Inf/out-of-range) into valid bounds. New instances default to Duck
+Auto (when Off, smoothly apply the Low-Only amount; Full/Low-Only take
+precedence). States and A/B snapshots missing this new boolean load with Auto
+off; the three existing normalized Duck Mode automation values are unchanged.
 
 ## Threading & Scope Data Path
 
 - **Audio thread:** Lock-free, allocation-free processing inside `ProcessorChain`.
   Publishes `ScopeFrame` snapshots through a `TripleBuffer<ScopeFrame>` roughly every
   16.4 ms (~61 Hz), including progressive capture slices and monotonic `triggerSeq`
-  counters for LED flashes and onset lock.
+  counters for LED flashes and onset lock. A separate opt-in native-rate
+  4096-sample triple buffer supplies the Pro Spectrum without FFT on the
+  audio thread or analysis of the aliased waveform samples.
 - **Background worker:** Single `juce::Thread` owned by `ProcessorChain` solely to
   rebuild `SubTaperAllPassFIR` basis buffers when the sample rate or taper frequency
   changes (retired buffers freed off the audio thread).
 - **UI thread:** `PluginEditor` consumes `ScopeFrame` snapshots without touching DSP
   state. `ScopeView` caches rendered waveforms in a physical-resolution `juce::Image`
-  and uses a tiled 8×8 diagonal hatch image for cancellation fills.
+  and uses a tiled 8×8 diagonal hatch image for cancellation fills. Spectrum
+  FFT/windowing runs only on the UI thread for new native-rate frames.
 
 ## Dual-View UI (`SIMPLE` / `PRO`)
 
@@ -90,12 +112,11 @@ Both views bind directly to the same APVTS parameters and `ScopeView` instance; 
 
 - **`SIMPLE` (default, `700 × 470`):** Compact header (`SIMPLE | PRO`, preset, bypass,
   theme, scale), `ScopeView` in compact mode with status pill and onboarding overlay,
-  4 large dials (`Threshold` with trigger LED, `Optimize At`, `ReTrigger`, and smart
-  `Duck` that auto-switches `v2_duck_mode` from `Off` to `Low-Only` when raised above
-  `0.5%`), plus a `Peak Guard` toggle.
+  active status/processing-mode readout, four dials (`Threshold`, `Optimize At`,
+  `ReTrigger`, `Duck`), an independent Duck Auto toggle, and a `Sample Guard` toggle.
 - **`PRO` (`920 × 580`, or `920 × 710` with `Manual / Advanced`):** Full studio header
   (`ALIGN`, `LATENCY`, `ROTATION`, preset, A/B/Copy, Undo/Redo, bypass, theme, scale),
-  full `ScopeView` (`Ghost`, `Sum`, `Neg vZoom`, `Freeze`), `TelemetryStrip` (coherence,
+  full `ScopeView` (`Ghost`, `Sum`, `Neg vZoom`, `Freeze`, `Spectrum`), `TelemetryStrip` (coherence,
   last hit angle, 8-hit Clash Map, Peak / Δ dB, `OVER`, `Auto Align Once`), 5 primary
   dials with sync selectors, and the expandable `Manual / Advanced` row with dimmed
   (`alpha = 0.42`) inactive controls.

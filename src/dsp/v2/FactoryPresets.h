@@ -9,7 +9,7 @@ enum Param : std::size_t
 {
     Align, Latency, Rotation, Threshold, Optimize, OptimizeSync, Retrigger, RetriggerSync,
     Phase, Taper, Duck, Amount, DuckFrequency, Release, Mono, MonoFrequency, Guard,
-    Listen, Bypass, ParamCount
+    Listen, Bypass, DuckAuto, ParamCount
 };
 using ParameterValues = std::array<float, ParamCount>;
 extern const std::array<const char*, ParamCount> parameterIds;

@@ -34,6 +34,7 @@ public:
         double radians = 0, coherence = 0, dominantHz = 60;
         bool valid = false;
         bool inverted = false;
+        bool protectAttack = false;
     };
 
     void prepare(double rate);
@@ -42,7 +43,7 @@ public:
     // Chronological, already low-passed (200 Hz) full-rate samples.
     Result lookahead(std::span<const double> kick, std::span<const double> bass,
                      int first, int count, int hannOffset, int hannWidth,
-                     bool wasInverted, Accumulator& sums) noexcept;
+                     bool wasInverted, Accumulator& sums, int attackStart = -1, int attackCount = 0) noexcept;
     static Result evaluate(const Accumulator& sums, bool wasInverted) noexcept;
 
 private:

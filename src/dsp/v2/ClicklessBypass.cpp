@@ -3,9 +3,9 @@
 
 namespace kicklock::v2
 {
-void ClicklessBypass::prepare(double rate) noexcept
+void ClicklessBypass::prepare(double rate, double fadeMs) noexcept
 {
-    length = detail::fadeLength(rate, 10);
+    length = detail::fadeLength(rate, fadeMs);
     reset();
 }
 void ClicklessBypass::reset(bool bypassed) noexcept

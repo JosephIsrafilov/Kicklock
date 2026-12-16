@@ -63,7 +63,13 @@ void TelemetryStrip::updateStatus()
     const auto* bus = processor.getBus(true, 1);
     const bool bypass = processor.apvts.getRawParameterValue("v2_bypass")->load() > 0.5f;
     const juce::String next = (bypass || frame.bypassed) ? "BYPASSED"
-        : bus == nullptr || !bus->isEnabled() ? "NO SIDECHAIN" : !frame.sidechainPresent ? "WAITING FOR KICK" : "";
+        : bus == nullptr || !bus->isEnabled() ? "NO SIDECHAIN"
+        : !frame.sidechainPresent ? "WAITING FOR KICK"
+        : frame.alignMode == 2 ? "MANUAL PHASE"
+        : frame.alignmentValid ? ""
+        : frame.alignmentRejected ? "LOW CONFIDENCE"
+        : frame.sidechainDetected ? (frame.wideKick ? "WIDE KICK DETECTED" : "KICK DETECTED")
+        : "NO ACTIVE ALIGNMENT";
     if (next != status)
     {
         status = next;
@@ -76,7 +82,8 @@ void TelemetryStrip::setFrame(const kicklock::v2::ScopeFrame& next)
     if (next.frameSeq == frame.frameSeq) return;
     const bool changed = int(frame.coherence * 100) != int(next.coherence * 100) || frame.thetaDeg != next.thetaDeg
         || frame.sumPeakDb != next.sumPeakDb || frame.peakDeltaDb != next.peakDeltaDb
-        || frame.overZeroDb != next.overZeroDb || frame.rotationMode != next.rotationMode || frame.frameSeq == 0;
+        || frame.overZeroDb != next.overZeroDb || frame.rotationMode != next.rotationMode || frame.frameSeq == 0
+        || frame.alignmentValid != next.alignmentValid || frame.alignMode != next.alignMode;
     const bool autoChanged = frame.autoAlignOnceActive != next.autoAlignOnceActive;
     frame = next;
     auto ordered = frame.clashMap;
@@ -107,13 +114,13 @@ void TelemetryStrip::paint(juce::Graphics& g)
     const auto noValue = juce::String::fromUTF8("—");
     caption("COHERENCE", 13);
     const auto coherence = juce::roundToInt(frame.coherence * 100);
-    text(g, frame.frameSeq == 0 ? noValue : juce::String(coherence) + "%", {13, 17, 85, 23}, quality(frame.coherence, p), 20, juce::Justification::centredLeft, true);
-    caption("LAST HIT ANGLE", 118);
+    text(g, frame.alignmentValid ? juce::String(coherence) + "%" : noValue, {13, 17, 85, 23}, frame.alignmentValid ? quality(frame.coherence, p) : p.muted, 20, juce::Justification::centredLeft, true);
+    caption("ALIGN ANGLE", 118);
     const auto angle = frame.rotationMode == 2 ? juce::String(juce::roundToInt(std::abs(frame.thetaDeg))) + juce::String::fromUTF8("° LIGHT")
                                                : signedValue(frame.thetaDeg) + juce::String::fromUTF8("°");
-    text(g, frame.frameSeq == 0 ? noValue : angle, {118, 18, 116, 22}, p.text, 16, juce::Justification::centredLeft, true);
+    text(g, (frame.alignMode == 2 || frame.alignmentValid) && frame.frameSeq != 0 ? angle : noValue, {118, 18, 116, 22}, p.text, 16, juce::Justification::centredLeft, true);
     caption("CLASH MAP   /   LAST 8 HITS", 250);
-    caption(juce::String::fromUTF8("PEAK  /  Δ dB"), 455);
+    caption(juce::String::fromUTF8("SAMPLE PEAK  /  Δ"), 455);
     text(g, frame.frameSeq == 0 ? noValue : juce::String(frame.sumPeakDb, 1) + "  /  " + signedValue(frame.peakDeltaDb),
          {455, 18, 109, 22}, p.text, 15, juce::Justification::centredLeft, true);
     if (frame.overZeroDb)

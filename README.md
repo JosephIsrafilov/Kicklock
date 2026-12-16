@@ -1,4 +1,4 @@
-# KickLock 2.2
+# KickLock 2.3
 
 KickLock aligns the phase of a bass track to a sidechained kick. Place it on
 bass, send the kick to the plugin sidechain, and watch the trigger-locked scope
@@ -12,24 +12,34 @@ Switch between **SIMPLE** and **PRO** in the header at any time — both views
 control the exact same engine and parameters without changing audio.
 
 - **SIMPLE** (default, `700 × 470`): minimal workflow with the live scope,
-  status pill / onboarding hints, **Peak Guard**, and four large controls
-  (**Threshold** with trigger LED, **Optimize At**, **ReTrigger**, and smart
-  **Duck** — turning it up automatically engages **Low-Only** ducking).
+  honest alignment status, active alignment/latency/rotation/duck modes,
+  **Sample Guard**, and four large controls (**Threshold**, **Optimize At**,
+  **ReTrigger**, **Duck**). **Auto** uses Low-Only with an Off base mode;
+  disable Auto for explicit Off. Factory presets and old projects keep their
+  stored modes.
 - **PRO** (`920 × 580`, or `920 × 710` with **Manual / Advanced**): full studio
   controls, **A/B + Copy**, **Undo/Redo**, **Ghost / Sum / Neg vZoom / Freeze**
-  scope toggles, **Clash Map**, peak telemetry, **Auto Align Once**, and dimming
+  scope toggles, **Spectrum**, **Clash Map**, peak telemetry, **Auto Align Once**, and dimming
   for controls inactive in the current mode.
 
 ## Engine Modes
 
 | Control | Modes |
 | --- | --- |
-| Latency | **STUDIO** 96 ms, **SHORT** ~43 ms at 48 kHz (causal window up to 32 ms), **LIVE** 0 ms (window clamped to 14–30 ms) |
-| Align | **PER-HIT** decides once per detected kick; **FOLLOW** tracks phase while the kick is usable; **STATIC** uses the manual angle or Auto Align Once. |
+| Latency | **STUDIO** 96 ms, **SHORT** ~43 ms at 48 kHz (causal window up to 32 ms), **LIVE** 0 ms (Per-Hit window clamped to 14–30 ms) |
+| Align | **PER-HIT** decides once per kick, rejects weak or Side-dominant references, and fades back to the manual/neutral baseline between passages; **FOLLOW** tracks phase while the kick is usable; **STATIC** uses the manual angle or Auto Align Once. |
 | Rotation | **FULL** rotates the full band; **SUB-TAPER** concentrates rotation in the lows; **LIGHT** chooses polarity instead of continuous rotation. |
 
-Post-processing includes an auto-normalized **Kick Ducker** (adapts to kick
-level so duck percentage responds consistently), **Sub Mono**, **Peak Guard**,
+Choose the latency mode while stopped and let the new PDC settle before
+restarting playback. If a host does not provide stopped processing callbacks,
+reinitialize the plugin or audio engine. **Live** means zero reported PDC,
+not zero detection time: in Per-Hit a new decision needs about 14–30 ms,
+then a short fade. Use Studio or Short if the very first attack must be aligned.
+
+The auto-normalized **Kick Ducker** adapts its depth to kick level and leaves
+bass unchanged at unity. **Sample Guard** monitors the mono kick plus either
+bass channel, reducing only bass; it is neither a true-peak limiter nor a
+master-bus ceiling. Other options include **Sub Mono**
 and latency-aligned **Clickless Bypass**. Use **Manual / Advanced** for signed
 delay, polarity, phase filter, crossover, and Bass / Sum / Kick / Delta monitoring.
 For detuned unison or a drifting bass phase, prefer **FULL** or **SUB-TAPER**

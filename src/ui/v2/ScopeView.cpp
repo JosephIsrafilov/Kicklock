@@ -12,10 +12,10 @@ namespace
 constexpr auto n = kicklock::v2::kScopeSamples;
 constexpr float preRatio = float(kicklock::v2::kScopePreTriggerSamples) / float(n - 1);
 constexpr std::array<const char*, 10> notes {"ms", "1/32", "1/16", "1/16d", "1/16t", "1/8", "1/8d", "1/8t", "1/4", "1/2"};
-constexpr std::array<const char*, 10> reactiveParamIds {
+constexpr std::array<const char*, 11> reactiveParamIds {
     "v2_manual_phase_deg", "v2_duck_amount", "v2_duck_mode", "delay_ms",
     "polarity_invert", "allpass_enable", "allpass_freq", "crossover_enable",
-    "v2_sub_mono_enable", "v2_bypass"
+    "v2_sub_mono_enable", "v2_bypass", "v2_duck_auto"
 };
 }
 
@@ -23,7 +23,8 @@ ScopeView::ScopeView(KickLockAudioProcessor& p, const KickLockV2LookAndFeel& ski
     : processor(p), look(skin),
       marker(*p.apvts.getParameter("v2_optimize_at_ms"), [this](float v) { optimizeMs = v; repaint(); }),
       syncAttachment(*p.apvts.getParameter("v2_optimize_at_sync"), [this](float v) { sync = choiceIndex(v, 9); repaint(); }),
-      duckAttachment(*p.apvts.getParameter("v2_duck_mode"), [this](float v) { duckMode = choiceIndex(v, 2); repaint(); })
+      duckAttachment(*p.apvts.getParameter("v2_duck_mode"), [this](float v) { duckMode = choiceIndex(v, 2); repaint(); }),
+      autoDuckAttachment(*p.apvts.getParameter("v2_duck_auto"), [this](float v) { autoDuckEnabled = v > 0.5f; repaint(); })
 {
     setName("Trigger-Locked Oscilloscope");
     for (auto* button : {&ghost, &sum, &zoom, &freeze})
@@ -32,6 +33,11 @@ ScopeView::ScopeView(KickLockAudioProcessor& p, const KickLockV2LookAndFeel& ski
         button->setClickingTogglesState(true);
         addAndMakeVisible(*button);
     }
+    spectrumButton.setName("Frequency Spectrum");
+    spectrumButton.setClickingTogglesState(true);
+    spectrumButton.setTooltip("Switch between the triggered waveform and the live spectrum of the kick reference and mono-summed bass, before and after processing");
+    spectrumButton.onClick = [this] { syncViewControls(); };
+    addAndMakeVisible(spectrumButton);
     ghost.setTooltip("Show the unprocessed bass waveform");
     sum.setTooltip("Show Kick + Bass and highlight samples above 0 dBFS");
     zoom.setTooltip(juce::String::fromUTF8("Extend the vertical scale to ±2.0 (+6 dBFS)"));
@@ -55,21 +61,117 @@ ScopeView::ScopeView(KickLockAudioProcessor& p, const KickLockV2LookAndFeel& ski
     marker.sendInitialUpdate();
     syncAttachment.sendInitialUpdate();
     duckAttachment.sendInitialUpdate();
+    autoDuckAttachment.sendInitialUpdate();
 }
 
-ScopeView::~ScopeView() { if (dragging) marker.endGesture(); }
+ScopeView::~ScopeView()
+{
+    if (spectrumActive) processor.setSpectrumEnabled(false);
+    if (dragging) marker.endGesture();
+}
 
 void ScopeView::setCompactMode(bool compact)
 {
     if (compactMode == compact)
         return;
     compactMode = compact;
-    for (auto* button : {&ghost, &sum, &zoom, &freeze})
-        button->setVisible(!compactMode);
     if (compactMode)
+    {
         freeze.setToggleState(false, juce::dontSendNotification);
+        spectrumButton.setToggleState(false, juce::dontSendNotification);
+    }
+    syncViewControls();
+}
+
+void ScopeView::syncViewControls()
+{
+    const bool active = !compactMode && spectrumButton.getToggleState();
+    if (active != spectrumActive)
+    {
+        spectrumActive = active;
+        spectrumRate = 0.0;
+        processor.setSpectrumEnabled(active);
+        if (dragging) { marker.endGesture(); dragging = false; }
+        hover = false;
+    }
+    spectrumButton.setVisible(!compactMode);
+    spectrumButton.setButtonText(spectrumActive ? "Waveform" : "Spectrum");
+    for (auto* button : {&ghost, &sum, &zoom, &freeze})
+        button->setVisible(!compactMode && !spectrumActive);
     resized();
     repaint();
+}
+
+void ScopeView::updateSpectrum()
+{
+    if (!spectrumActive || !processor.readSpectrum(spectrumFrame) || spectrumFrame.sampleRate <= 0.0)
+        return;
+    spectrumRate = spectrumFrame.sampleRate;
+    const std::array inputs {&spectrumFrame.kick, &spectrumFrame.bassPre, &spectrumFrame.bassPost};
+    for (size_t signal = 0; signal < inputs.size(); ++signal)
+    {
+        fftWork.fill(0.0f);
+        std::copy(inputs[signal]->begin(), inputs[signal]->end(), fftWork.begin());
+        spectrumWindow.multiplyWithWindowingTable(fftWork.data(), fftSize);
+        fft.performFrequencyOnlyForwardTransform(fftWork.data(), true);
+        for (size_t bin = 0; bin <= fftSize / 2; ++bin)
+            spectrumDb[signal][bin] = juce::Decibels::gainToDecibels(fftWork[bin] * (4.0f / float(fftSize)), -96.0f);
+    }
+    repaint();
+}
+
+void ScopeView::paintSpectrum(juce::Graphics& g, const Palette& p, juce::Rectangle<float> plot)
+{
+    text(g, "FREQUENCY SPECTRUM", {30, 11, 260, 22}, p.text, 14.f, juce::Justification::centredLeft, true);
+    text(g, "KICK", {56, 40, 68, 16}, p.kick, 10.5f);
+    text(g, "BASS PRE", {127, 40, 88, 16}, p.ghost, 10.5f);
+    text(g, "BASS POST", {218, 40, 94, 16}, p.bass, 10.5f);
+    text(g, "MONO MONITOR  /  Hz", {320, 40, 180, 16}, p.muted, 10.5f);
+    if (spectrumRate <= 0.0)
+    {
+        text(g, "Play audio to show the spectrum", plot.toNearestInt(), p.muted, 14.f, juce::Justification::centred);
+        return;
+    }
+    const auto topHz = float(std::min(20000.0, spectrumRate * 0.5));
+    if (topHz <= 20.f) return;
+    const auto x = [&](float hz) { return plot.getX() + plot.getWidth() * std::log(hz / 20.f) / std::log(topHz / 20.f); };
+    const auto y = [&](float db) { return plot.getBottom() - plot.getHeight() * (std::clamp(db, -96.f, 0.f) + 96.f) / 96.f; };
+    g.setColour(p.background);
+    g.fillRect(plot);
+    for (int hz : {20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000})
+    {
+        if (float(hz) > topHz) continue;
+        const int at = juce::roundToInt(x(float(hz)));
+        g.setColour(p.border);
+        g.drawVerticalLine(at, plot.getY(), plot.getBottom());
+        text(g, hz >= 1000 ? juce::String(hz / 1000) + "k" : juce::String(hz), {at - 18, int(plot.getBottom()) + 3, 36, 16}, p.muted, 10.f, juce::Justification::centred);
+    }
+    for (int db = 0; db >= -96; db -= 24)
+    {
+        const int at = juce::roundToInt(y(float(db)));
+        g.setColour(p.border);
+        g.drawHorizontalLine(at, plot.getX(), plot.getRight());
+        text(g, juce::String(db), {6, at - 7, 44, 14}, p.muted, 10.f, juce::Justification::centredRight);
+    }
+    text(g, "dBFS", {9, 41, 40, 14}, p.muted, 10.f);
+    const juce::Graphics::ScopedSaveState clip(g);
+    g.reduceClipRegion(plot.getSmallestIntegerContainer());
+    const std::array colours {p.kick, p.ghost.withAlpha(0.65f), p.bass};
+    const float binHz = float(spectrumRate / double(fftSize));
+    for (size_t signal = 0; signal < colours.size(); ++signal)
+    {
+        juce::Path trace;
+        for (size_t bin = 1; bin <= fftSize / 2; ++bin)
+        {
+            const float hz = float(bin) * binHz;
+            if (hz < 20.f) continue;
+            if (hz > topHz) break;
+            if (trace.isEmpty()) trace.startNewSubPath(x(hz), y(spectrumDb[signal][bin]));
+            else trace.lineTo(x(hz), y(spectrumDb[signal][bin]));
+        }
+        g.setColour(colours[signal]);
+        g.strokePath(trace, juce::PathStrokeType(1.35f));
+    }
 }
 
 void ScopeView::checkReactiveParameters()
@@ -100,7 +202,17 @@ void ScopeView::syncPreferences()
 
 void ScopeView::setFrame(const kicklock::v2::ScopeFrame& next)
 {
-    if (next.frameSeq > latest.frameSeq) latest = next;
+    if (next.frameSeq > latest.frameSeq)
+    {
+        const bool statusChanged = next.sidechainPresent != latest.sidechainPresent
+            || next.alignmentValid != latest.alignmentValid || next.alignMode != latest.alignMode
+            || next.bypassed != latest.bypassed || next.triggerSeq != latest.triggerSeq
+            || next.alignmentRejected != latest.alignmentRejected || next.sidechainDetected != latest.sidechainDetected
+            || next.wideKick != latest.wideKick || next.triggerLocked != latest.triggerLocked || next.coherence != latest.coherence
+            || next.peakDeltaDb != latest.peakDeltaDb;
+        latest = next;
+        if (compactMode && statusChanged) repaint();
+    }
     if (next.triggerLocked && next.frameSeq > latestLocked.frameSeq) latestLocked = next;
     if (freeze.getToggleState() || next.frameSeq <= frame.frameSeq)
         return;
@@ -121,7 +233,7 @@ void ScopeView::setFrame(const kicklock::v2::ScopeFrame& next)
 void ScopeView::resized()
 {
     int x = getWidth() - 15;
-    for (auto [button, width] : {std::pair{&freeze, 57}, {&zoom, 76}, {&sum, 48}, {&ghost, 53}})
+    for (auto [button, width] : {std::pair{&spectrumButton, 77}, {&freeze, 57}, {&zoom, 76}, {&sum, 48}, {&ghost, 53}})
     {
         x -= width;
         button->setBounds(x, 12, width, 22);
@@ -157,7 +269,8 @@ float ScopeView::markerMs() const
 
 float ScopeView::effectiveMarkerMs() const
 {
-    const int mode = choiceIndex(processor.apvts.getRawParameterValue("v2_latency_mode")->load(), 2);
+    const int mode = latest.frameSeq > 0 ? latest.latencyMode
+        : choiceIndex(processor.apvts.getRawParameterValue("v2_latency_mode")->load(), 2);
     const float raw = markerMs();
     if (mode == 1) return std::min(raw, 32.f);
     if (mode == 2) return std::clamp(raw, 14.f, 30.f);
@@ -286,7 +399,7 @@ void ScopeView::rebuildWaveCache(juce::Rectangle<int> plotPx, float pixelScale)
         }
         trace(frame.kick, p.kick, 1.9f);
         trace(frame.bassPost, p.bass, 1.8f);
-        if (!compactMode && duckMode != 0) trace(frame.duckGain, p.duck, 1.5f, true);
+        if (!compactMode && (duckMode != 0 || autoDuckEnabled)) trace(frame.duckGain, p.duck, 1.5f, true);
         if (count < n)
         {
             const float sweepX = x(count - 1);
@@ -303,9 +416,24 @@ void ScopeView::rebuildWaveCache(juce::Rectangle<int> plotPx, float pixelScale)
     cachedGhost = !compactMode && ghost.getToggleState();
     cachedSum = !compactMode && sum.getToggleState();
     cachedZoom = useZoom;
-    cachedDuckMode = compactMode ? 0 : duckMode;
+    cachedDuckMode = compactMode ? 0 : duckMode + (autoDuckEnabled ? 4 : 0);
     cachedCompact = compactMode;
     cachedValidSamples = count;
+}
+
+ScopeView::PhaseStatus ScopeView::phaseStatus() const
+{
+    if (processor.apvts.getRawParameterValue("v2_bypass")->load() > 0.5f || latest.bypassed)
+        return PhaseStatus::Bypassed;
+    if (const auto* bus = processor.getBus(true, 1); bus == nullptr || !bus->isEnabled())
+        return PhaseStatus::NoSidechain;
+    if (!latest.sidechainPresent) return PhaseStatus::Waiting;
+    if (latest.alignMode == 2) return PhaseStatus::Manual;
+    if (latest.alignmentValid) return PhaseStatus::Aligned;
+    if (latest.alignmentRejected) return PhaseStatus::Rejected;
+    if (latest.sidechainDetected)
+        return latest.wideKick ? PhaseStatus::WideKickDetected : PhaseStatus::KickDetected;
+    return PhaseStatus::Inactive;
 }
 
 void ScopeView::paint(juce::Graphics& g)
@@ -323,9 +451,14 @@ void ScopeView::paint(juce::Graphics& g)
     panel(g, getLocalBounds().toFloat(), p);
     g.setColour(p.accent);
     g.fillEllipse(16, 19, 6, 6);
+    if (spectrumActive)
+    {
+        paintSpectrum(g, p, plot);
+        return;
+    }
     text(g, compactMode ? "PHASE LOCK SCOPE" : "TRIGGER-LOCKED SCOPE", {30, 11, 220, 22}, p.text, 14.f, juce::Justification::centredLeft, true);
     if (!compactMode)
-        text(g, frame.triggerLocked ? "ONSET LOCK" : "TIME DOMAIN", {240, 11, 110, 22}, p.muted, 10.5f);
+        text(g, frame.triggerLocked ? "ONSET CAPTURE" : "TIME DOMAIN", {240, 11, 110, 22}, p.muted, 10.5f);
 
     auto legend = [&](int start, juce::Colour colour, const char* title, int width, int rowY = 41)
     {
@@ -339,7 +472,7 @@ void ScopeView::paint(juce::Graphics& g)
         legend(83, p.bass, "BASS POST", 75);
         if (ghost.getToggleState()) legend(180, p.ghost, "BASS PRE", 67);
         if (sum.getToggleState()) legend(264, p.sum, "SUM", 44);
-        if (duckMode != 0) legend(331, p.duck, "DUCK GAIN", 74);
+        if ((duckMode != 0 || autoDuckEnabled)) legend(331, p.duck, "DUCK GAIN", 74);
         legend(584, p.add, "ADDITION", 72);
         legend(675, p.clash, "CANCELLATION", 96);
         text(g, "dBFS", {10, 51, 41, 16}, p.muted, 10.f);
@@ -359,7 +492,7 @@ void ScopeView::paint(juce::Graphics& g)
     {
         legend(16, p.kick, "KICK", 44, 29);
         legend(74, p.bass, "BASS", 44, 29);
-        legend(132, p.add, "LOCK", 44, 29);
+        legend(132, p.add, "ADDING", 50, 29);
     }
 
     for (int ms = -10; ms <= 100; ms += (compactMode ? 20 : 10))
@@ -379,7 +512,7 @@ void ScopeView::paint(juce::Graphics& g)
         || cachedGhost != (!compactMode && ghost.getToggleState())
         || cachedSum != (!compactMode && sum.getToggleState())
         || cachedZoom != (!compactMode && zoom.getToggleState())
-        || cachedDuckMode != (compactMode ? 0 : duckMode)
+        || cachedDuckMode != (compactMode ? 0 : duckMode + (autoDuckEnabled ? 4 : 0))
         || cachedCompact != compactMode
         || cachedValidSamples != count;
     if (cacheDirty)
@@ -390,7 +523,8 @@ void ScopeView::paint(juce::Graphics& g)
     {
         const juce::Graphics::ScopedSaveState clip(g);
         g.reduceClipRegion(plotPx);
-        const int mode = choiceIndex(processor.apvts.getRawParameterValue("v2_latency_mode")->load(), 2);
+        const int mode = latest.frameSeq > 0 ? latest.latencyMode
+        : choiceIndex(processor.apvts.getRawParameterValue("v2_latency_mode")->load(), 2);
         const float ms = effectiveMarkerMs();
         float leftMs = 0.f, rightMs = 0.f;
         if (mode == 2) { leftMs = 3.5f; rightMs = ms; }
@@ -408,7 +542,8 @@ void ScopeView::paint(juce::Graphics& g)
         g.drawLine(markerX(), plot.getY(), markerX(), plot.getBottom(), 1.35f);
     }
 
-    const int mode = choiceIndex(processor.apvts.getRawParameterValue("v2_latency_mode")->load(), 2);
+    const int mode = latest.frameSeq > 0 ? latest.latencyMode
+        : choiceIndex(processor.apvts.getRawParameterValue("v2_latency_mode")->load(), 2);
     const float rawMs = markerMs();
     juce::String badgeText;
     if (sync != 0)
@@ -431,35 +566,29 @@ void ScopeView::paint(juce::Graphics& g)
 
     if (compactMode)
     {
-        const auto* bus = processor.getBus(true, 1);
-        const bool isBypassed = processor.apvts.getRawParameterValue("v2_bypass")->load() > 0.5f || frame.bypassed;
-        const bool noBus = (bus == nullptr || !bus->isEnabled());
-        const bool waiting = !isBypassed && !noBus && !frame.sidechainPresent;
+        const auto status = phaseStatus();
+        const bool isBypassed = status == PhaseStatus::Bypassed;
+        const bool noBus = status == PhaseStatus::NoSidechain;
+        const bool waiting = status == PhaseStatus::Waiting;
 
         juce::String pillText;
         juce::Colour pillColour = p.muted;
-        if (isBypassed)
+        switch (status)
         {
-            pillText = "BYPASSED";
-            pillColour = p.duck;
-        }
-        else if (noBus)
-        {
-            pillText = "NO SIDECHAIN";
-            pillColour = p.muted;
-        }
-        else if (waiting)
-        {
-            pillText = "WAITING FOR KICK";
-            pillColour = p.duck;
-        }
-        else
-        {
-            const int pct = juce::roundToInt(frame.coherence * 100.f);
-            pillColour = frame.coherence >= 0.75f ? p.good : frame.coherence >= 0.45f ? p.duck : p.clash;
-            pillText = juce::String::fromUTF8("LOCKED  ·  ") + juce::String(pct) + "%";
-            if (std::isfinite(frame.peakDeltaDb) && frame.peakDeltaDb > -40.f && frame.frameSeq > 0)
-                pillText += juce::String::fromUTF8("   Δ ") + juce::String(frame.peakDeltaDb >= 0 ? "+" : "") + juce::String(frame.peakDeltaDb, 1) + " dB";
+            case PhaseStatus::Bypassed: pillText = "BYPASSED"; pillColour = p.duck; break;
+            case PhaseStatus::NoSidechain: pillText = "NO SIDECHAIN"; break;
+            case PhaseStatus::Waiting: pillText = "WAITING FOR KICK"; pillColour = p.duck; break;
+            case PhaseStatus::Manual: pillText = "MANUAL PHASE"; break;
+            case PhaseStatus::Aligned:
+                pillColour = p.good;
+                pillText = juce::String::fromUTF8("ALIGNED  ·  ") + juce::String(juce::roundToInt(latest.coherence * 100.f)) + "%";
+                if (std::isfinite(latest.peakDeltaDb) && latest.peakDeltaDb > -40.f)
+                    pillText += juce::String::fromUTF8("   Δ ") + juce::String(latest.peakDeltaDb >= 0 ? "+" : "") + juce::String(latest.peakDeltaDb, 1) + " dB";
+                break;
+            case PhaseStatus::Rejected: pillText = "LOW CONFIDENCE"; pillColour = p.duck; break;
+            case PhaseStatus::KickDetected: pillText = "KICK DETECTED"; pillColour = p.duck; break;
+            case PhaseStatus::WideKickDetected: pillText = "WIDE KICK DETECTED"; pillColour = p.duck; break;
+            case PhaseStatus::Inactive: pillText = "NO ACTIVE ALIGNMENT"; break;
         }
 
         const int pillW = std::max(118, juce::roundToInt(pillText.length() * 6.8f) + (isBypassed || noBus || waiting ? 22 : 34));
@@ -490,7 +619,7 @@ void ScopeView::paint(juce::Graphics& g)
             g.drawRoundedRectangle(placed.reduced(0.5f), 9, 1);
             const juce::String title = noBus ? "No Kick Sidechain Connected" : "Waiting for Kick Hits";
             const juce::String subtitle = noBus
-                ? juce::String::fromUTF8("Route your Kick track to KickLock's sidechain input — phase locks automatically.")
+                ? juce::String("Insert KickLock on the bass track, then route your kick to its sidechain.")
                 : juce::String("Play your loop or lower Threshold until the trigger LED flashes.");
             text(g, title, placed.toNearestInt().withTrimmedTop(11).withHeight(22), p.text, 13.5f, juce::Justification::centred, true);
             text(g, subtitle, placed.toNearestInt().withTrimmedTop(35).withTrimmedLeft(14).withTrimmedRight(14).withHeight(20), p.muted, 11.f, juce::Justification::centred);
@@ -517,7 +646,7 @@ void ScopeView::paint(juce::Graphics& g)
 
 void ScopeView::mouseMove(const juce::MouseEvent& e)
 {
-    const bool nextHover = plotBounds().contains(e.position);
+    const bool nextHover = !spectrumActive && plotBounds().contains(e.position);
     const bool moved = (nextHover != hover) || (nextHover && e.position != cursor);
     cursor = e.position;
     hover = nextHover;
@@ -535,7 +664,7 @@ void ScopeView::mouseExit(const juce::MouseEvent&)
 }
 void ScopeView::mouseDown(const juce::MouseEvent& e)
 {
-    if (!e.mods.isLeftButtonDown() || !plotBounds().contains(e.position) || std::abs(e.position.x - markerX()) > 9)
+    if (spectrumActive || !e.mods.isLeftButtonDown() || !plotBounds().contains(e.position) || std::abs(e.position.x - markerX()) > 9)
         return;
     processor.getUndoManager().beginNewTransaction("Move Optimize At");
     marker.beginGesture();

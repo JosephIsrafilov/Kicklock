@@ -1,6 +1,7 @@
 #include "TestCommon.h"
 #include "PluginEditor.h"
 #include "ui/v2/ScopeView.h"
+#include <set>
 
 namespace
 {
@@ -55,7 +56,7 @@ kicklock::v2::ScopeFrame previewFrame()
     f.frameSeq = 10000;
     f.triggerSeq = 12;
     f.validSamples = kicklock::v2::kScopeSamples;
-    f.triggerLocked = f.sidechainPresent = true;
+    f.triggerLocked = f.sidechainPresent = f.alignmentValid = f.sidechainDetected = true;
     f.windowMs = 115;
     f.coherence = 0.84f;
     f.thetaDeg = 64.2f;
@@ -98,6 +99,7 @@ public:
         controls();
         valueFormattingAndLayout();
         liveScope();
+        honestStatusAndSpectrum();
         screenshots();
     }
 private:
@@ -149,9 +151,10 @@ private:
             expect(scope == nullptr, "No child survives editor destruction");
         }
 
-        // Smart Duck knob in SIMPLE auto-enables Low-Only when turned up from Off.
+        // Simple Auto handles increasing amount without rewriting the legacy duck mode.
         {
             set(p, "v2_duck_mode", 0);
+            set(p, "v2_duck_auto", 1);
             set(p, "v2_duck_amount", 0);
             p.setProView(false);
             KickLockAudioProcessorEditor editor(p);
@@ -160,7 +163,9 @@ private:
             if (duck != nullptr)
             {
                 duck->setValue(35.0, juce::sendNotificationSync);
-                expectEquals(get(p, "v2_duck_mode"), 2.f, "SIMPLE Duck knob auto-engages Low-Only from Off");
+                expectEquals(get(p, "v2_duck_mode"), 0.f, "SIMPLE Duck Amount never rewrites the legacy mode");
+                expectEquals(get(p, "v2_duck_amount"), 35.f, "SIMPLE Duck Amount writes the amount");
+                expectEquals(get(p, "v2_duck_auto"), 1.f, "The explicit Auto setting remains enabled");
             }
         }
 
@@ -190,7 +195,7 @@ private:
         expectEquals(factory->getNumItems(), 6);
         factory->setSelectedId(5, juce::sendNotificationSync);
         expectEquals(get(p, "v2_latency_mode"), 2.f);
-        expect(click(*editor, "STUDIO 96ms"));
+        expect(click(*editor, "STUDIO"));
         expectEquals(get(p, "v2_latency_mode"), 0.f);
         expect(click(*editor, "FOLLOW"));
         expectEquals(get(p, "v2_align_mode"), 1.f);
@@ -288,6 +293,63 @@ private:
         expect(named(editor, "Sub-Taper Freq Control")->getAlpha() > 0.9f);
     }
 
+    void honestStatusAndSpectrum()
+    {
+        beginTest("Latest audio status stays truthful when waveform is held; Spectrum is Pro-only");
+        using Scope = kicklock::ui::v2::ScopeView;
+        using Status = Scope::PhaseStatus;
+        KickLockAudioProcessor p;
+        if (auto* sidechain = p.getBus(true, 1)) sidechain->enable(true);
+        p.prepareToPlay(48000, 128);
+        p.setProView(false);
+        KickLockAudioProcessorEditor editor(p);
+        auto* scope = named<Scope>(editor, "Trigger-Locked Oscilloscope");
+        auto* displayChoice = named<juce::Button>(editor, "Frequency Spectrum");
+        auto* summary = named<juce::Label>(editor, "Active processing modes");
+        expect(scope != nullptr && displayChoice != nullptr && summary != nullptr);
+        if (scope == nullptr || displayChoice == nullptr || summary == nullptr) return;
+        expect(!displayChoice->isVisible());
+        set(p, "v2_duck_mode", 0);
+        set(p, "v2_duck_auto", 0);
+        set(p, "v2_duck_amount", 69);
+        editor.updateTelemetry(1.0);
+        expectEquals(get(p, "v2_duck_mode"), 0.f, "Simple must never write hidden duck mode on automation");
+        expect(summary->getText().contains("Duck Off"));
+        expect(click(editor, "Auto", true));
+        editor.updateTelemetry(2.0);
+        expect(summary->getText().contains("Duck Auto (Low-Only)"));
+
+        auto frame = previewFrame();
+        frame.alignmentValid = frame.sidechainDetected = false;
+        frame.triggerLocked = false;
+        editor.displayScopeFrame(frame);
+        expect(scope->phaseStatus() == Status::Inactive);
+        frame.sidechainDetected = frame.triggerLocked = true;
+        ++frame.frameSeq;
+        editor.displayScopeFrame(frame);
+        expect(scope->phaseStatus() == Status::KickDetected);
+        frame.alignmentValid = true;
+        ++frame.frameSeq;
+        editor.displayScopeFrame(frame);
+        expect(scope->phaseStatus() == Status::Aligned);
+        const auto held = scope->displayedSequence();
+        frame.triggerLocked = frame.alignmentValid = false;
+        frame.alignmentRejected = true;
+        ++frame.frameSeq;
+        editor.displayScopeFrame(frame);
+        expectEquals(scope->displayedSequence(), held);
+        expect(scope->phaseStatus() == Status::Rejected, "Fresh rejection must not inherit the held waveform's alignment status");
+
+        expect(click(editor, "PRO"));
+        expect(displayChoice->isVisible());
+        expect(click(editor, "Frequency Spectrum", true));
+        expectEquals(displayChoice->getButtonText(), juce::String("Waveform"));
+        auto* ghost = named(editor, "Ghost");
+        expect(ghost != nullptr && !ghost->isVisible());
+        expect(click(editor, "SIMPLE"));
+        expect(!displayChoice->isVisible() && !displayChoice->getToggleState());
+    }
+
     void liveScope()
     {
         beginTest("VBlank throttle, 60 Hz TripleBuffer, progressive frame, and Freeze");
@@ -370,7 +432,25 @@ private:
             auto image = editor.createComponentSnapshot(editor.getLocalBounds(), true, 1.f);
             expectEquals(image.getWidth(), expectedW);
             expectEquals(image.getHeight(), expectedH);
-            expect(image.getPixelAt(58, 82) != image.getPixelAt(90, 225), "Snapshot is not blank");
+            if (image.isValid() && image.getWidth() == expectedW && image.getHeight() == expectedH)
+            {
+                // Sample painted controls and the centre of the scope independently.
+                // A few exact pixels hit backgrounds in multiple themes and are not a render test.
+                const auto distinctColours = [&](juce::Rectangle<int> area)
+                {
+                    std::set<juce::uint32> colours;
+                    for (int y = area.getY(); y < area.getBottom(); y += 3)
+                        for (int x = area.getX(); x < area.getRight(); x += 3)
+                            colours.insert(image.getPixelAt(x, y).getARGB());
+                    return colours.size();
+                };
+                expect(distinctColours({32, 18, expectedW - 64, 47}) > 40,
+                       juce::String(filename) + " renders the header and controls");
+                expect(distinctColours({expectedW / 7, expectedH / 4, expectedW * 5 / 7, expectedH / 4}) > 64,
+                       juce::String(filename) + " renders the scope grid, traces or onboarding card");
+                expect(distinctColours({32, expectedH - 107, expectedW - 64, 84}) > 40,
+                       juce::String(filename) + " renders the lower controls");
+            }
             const auto file = dir.getChildFile(filename);
             juce::FileOutputStream output(file);
             expect(output.openedOk() && output.setPosition(0) && output.truncate().wasOk());

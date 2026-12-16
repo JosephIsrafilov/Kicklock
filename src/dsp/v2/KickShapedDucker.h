@@ -14,9 +14,16 @@ public:
     void process(float* bass, int channels, float kick) noexcept;
     float getDuckGain() const noexcept { return gain; }
 private:
-    juce::dsp::LinkwitzRileyFilter<double> crossover;
+    struct Lowpass
+    {
+        double previousInput = 0, previousOutput = 0;
+        double tick(double x, double g) noexcept;
+    };
+    std::array<std::array<Lowpass, 2>, 2> lowpass {};
+    double coefficient = 0;
     ClicklessBypass dry, lowOnly;
-    double rate = 48000, envelope = 0, attack = 0, release = 0, amount = 0;
+    juce::SmoothedValue<double> amount;
+    double rate = 48000, envelope = 0, attack = 0, release = 0;
     double peakTracker = 0, peakRelease = 1;
     double releaseMs = 0, frequency = 0;
     float gain = 1;

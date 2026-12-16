@@ -25,7 +25,7 @@ public:
                 checkFixture (fx, 2);
         }
 
-        beginTest ("Weak/absent sidechain holds an angle acquired from real hits");
+        beginTest ("Per-Hit releases a correction when the sidechain turns weak or absent");
         auto strong = studio.resolveFixture ("same_note_phase_families");
         const auto weak = studio.resolveFixture ("weak_or_missing_kick");
         KickLockAudioProcessor p;
@@ -37,13 +37,24 @@ public:
         {
             const auto& previous = acquired.frames.back();
             expectGreaterThan (AudioSuite::lastHit (previous), 0);
-            expectGreaterThan (std::abs (previous.thetaDeg), 0.1f, "hold is not the default angle");
+            expect (std::any_of (acquired.frames.begin(), acquired.frames.end(), [] (const auto& frame)
+            {
+                return frame.alignmentValid && std::abs (frame.thetaDeg) > 0.1f;
+            }), "strong kick actually acquired an active nonzero correction");
             expect (std::all_of (held.frames.begin(), held.frames.end(), [&] (const auto& frame)
             {
-                return AudioSuite::lastHit (frame) == AudioSuite::lastHit (previous)
-                    && frame.thetaDeg == previous.thetaDeg;
-            }), "no new decisions; previous angle stays exact");
-            expect (! held.frames.back().sidechainPresent, "sidechain presence expires");
+                return AudioSuite::lastHit (frame) == AudioSuite::lastHit (previous);
+            }), "the weak sidechain never learns a replacement angle");
+            expect (! held.frames.back().sidechainPresent && ! held.frames.back().alignmentValid,
+                "sidechain presence and alignment validity expire");
+            expectEquals (held.frames.back().thetaDeg, 0.0f, "released to the neutral angle");
+            const auto latency = static_cast<std::size_t> (held.latency);
+            const auto last = held.output.size();
+            const auto tail = static_cast<std::size_t> (weak.sampleRate * 0.1);
+            expect (last > tail + latency && last - latency <= weak.bass.size()
+                && std::equal (held.output.end() - static_cast<std::ptrdiff_t> (tail), held.output.end(),
+                               weak.bass.begin() + static_cast<std::ptrdiff_t> (last - tail - latency)),
+                "after release, 100 ms of rolling bass nulls exactly with aligned input");
         }
 
         const auto loop = studio.resolveFixture ("loop_wrap_first_kick");

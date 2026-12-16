@@ -46,11 +46,11 @@ float sanitizeParameterValue (juce::RangedAudioParameter& parameter, const juce:
     return std::clamp (static_cast<float> (parsed), range.start, range.end);
 }
 
-constexpr std::array<const char*, 14> kDiscreteParameterIds {
+constexpr std::array<const char*, 15> kDiscreteParameterIds {
     "crossover_enable", "polarity_invert", "allpass_enable", "rotatorStages",
     "v2_align_mode", "v2_latency_mode", "v2_rotation_mode",
     "v2_optimize_at_sync", "v2_retrigger_sync", "v2_duck_mode",
-    "v2_sub_mono_enable", "v2_peak_guard", "v2_listen_mode", "v2_bypass"
+    "v2_sub_mono_enable", "v2_peak_guard", "v2_listen_mode", "v2_bypass", "v2_duck_auto"
 };
 } // namespace
 
@@ -186,13 +186,25 @@ void KickLockAudioProcessor::processV2Block (juce::AudioBuffer<float>& buffer, b
 
     double bpm = 120.0;
     bool hasTempo = false;
+    using Transport = kicklock::v2::ProcessorChain::Transport;
+    auto transport = Transport::Unknown;
     if (auto* play = getPlayHead())
         if (const auto position = play->getPosition())
+        {
+            // JUCE VST3 presents an engaged PositionInfo even for a null
+            // native ProcessContext: 0 samples / 0 Hz becomes NaN seconds,
+            // with both transport flags false. That is not a confirmed stop.
+            const auto seconds = position->getTimeInSeconds();
+            if (position->getIsPlaying() || position->getIsRecording())
+                transport = Transport::Playing;
+            else if (seconds && std::isfinite (*seconds))
+                transport = Transport::Stopped;
             if (const auto value = position->getBpm(); value && *value > 0.0 && std::isfinite (*value))
             {
                 bpm = *value;
                 hasTempo = true;
             }
+        }
     tempoAvailable.store (hasTempo, std::memory_order_relaxed);
     latestBpm.store (hasTempo ? static_cast<float> (bpm) : 0.0f, std::memory_order_relaxed);
 
@@ -205,7 +217,7 @@ void KickLockAudioProcessor::processV2Block (juce::AudioBuffer<float>& buffer, b
         polarityInvertParam->load (std::memory_order_relaxed) > 0.5f,
         phaseFilterEnabledParam->load (std::memory_order_relaxed) > 0.5f,
         crossoverEnableParam->load (std::memory_order_relaxed) > 0.5f
-    });
+    }, transport);
 
     const int sideChannels = connected ? sidechain.getNumChannels() : 0;
     auto* left = main.getWritePointer (0);
@@ -216,8 +228,8 @@ void KickLockAudioProcessor::processV2Block (juce::AudioBuffer<float>& buffer, b
     for (int n = 0; n < frames; ++n)
     {
         const float bass[] { left[n], right != nullptr ? right[n] : 0.0f };
-        const float kick = connected ? 0.5f * (kickLeft[n] + kickRight[n]) : 0.0f;
-        const auto result = v2Chain->process (bass, kick, connected);
+        const auto result = v2Chain->process (bass, connected ? kickLeft[n] : 0.0f,
+                                             connected ? kickRight[n] : 0.0f, connected);
         left[n] = result.bass[0];
         if (right != nullptr)
             right[n] = result.bass[1];
@@ -261,6 +273,17 @@ void KickLockAudioProcessor::setUiScale (float scale) noexcept
 void KickLockAudioProcessor::triggerAutoAlignOnce() noexcept { v2Chain->triggerAutoAlignOnce(); }
 int KickLockAudioProcessor::getV2LatencySamples() const noexcept { return v2Chain->latency(); }
 void KickLockAudioProcessor::syncV2HostLatency() { v2Chain->syncHostLatency(); }
+bool KickLockAudioProcessor::isLatencyChangePending() const noexcept { return v2Chain->latencyChangePending(); }
+bool KickLockAudioProcessor::isTransportPlaying() const noexcept
+{
+    return v2Chain->transportState() == kicklock::v2::ProcessorChain::Transport::Playing;
+}
+bool KickLockAudioProcessor::isTransportStateKnown() const noexcept
+{
+    return v2Chain->transportState() != kicklock::v2::ProcessorChain::Transport::Unknown;
+}
+bool KickLockAudioProcessor::readSpectrum(kicklock::v2::SpectrumFrame& frame) noexcept { return v2Chain->readSpectrum(frame); }
+void KickLockAudioProcessor::setSpectrumEnabled(bool enabled) noexcept { v2Chain->setSpectrumEnabled(enabled); }
 bool KickLockAudioProcessor::readScopeFrame (kicklock::v2::ScopeFrame& frame) noexcept
 {
     return v2Chain->readScope (frame);
@@ -395,7 +418,8 @@ void KickLockAudioProcessor::loadCompareSlotsFromState()
             {
                 const auto range = parameter->getNormalisableRange();
                 snapshot.v2Values[i] = readFinite (apvts.state, prefix + "_" + kicklock::v2::parameterIds[i],
-                                                   range.start, range.end, snapshot.v2Values[i]);
+                                                   range.start, range.end,
+                                                   i == kicklock::v2::DuckAuto ? 0.0f : snapshot.v2Values[i]);
             }
         }
         return snapshot;
@@ -539,7 +563,7 @@ void KickLockAudioProcessor::setStateInformation (const void* data, int sizeInBy
                                     ? sanitizeParameterValue (*parameter, existing.getProperty ("value"), defaultValue)
                                 : hasProp
                                     ? sanitizeParameterValue (*parameter, restoredState.getProperty (id), defaultValue)
-                                    : defaultValue;
+                                    : id == "v2_duck_auto" ? 0.0f : defaultValue;
         juce::ValueTree child ("PARAM");
         child.setProperty ("id", id, nullptr);
         child.setProperty ("value", safeValue, nullptr);

@@ -7,9 +7,9 @@ const std::array<const char*, ParamCount> parameterIds {
     "v2_optimize_at_ms", "v2_optimize_at_sync", "v2_retrigger_ms", "v2_retrigger_sync",
     "v2_manual_phase_deg", "v2_sub_taper_freq", "v2_duck_mode", "v2_duck_amount",
     "v2_duck_crossover", "v2_duck_release_ms", "v2_sub_mono_enable", "v2_sub_mono_freq",
-    "v2_peak_guard", "v2_listen_mode", "v2_bypass"
+    "v2_peak_guard", "v2_listen_mode", "v2_bypass", "v2_duck_auto"
 };
-const ParameterValues parameterDefaults {0, 0, 0, -24, 36, 0, 120, 0, 0, 120, 0, 0, 140, 90, 0, 100, 0, 0, 0};
+const ParameterValues parameterDefaults {0, 0, 0, -24, 36, 0, 120, 0, 0, 120, 0, 0, 140, 90, 0, 100, 0, 0, 0, 1};
 
 void addParameters(juce::AudioProcessorValueTreeState::ParameterLayout& layout)
 {
@@ -25,7 +25,7 @@ void addParameters(juce::AudioProcessorValueTreeState::ParameterLayout& layout)
     };
     const auto toggle = [&](Param p, const char* name)
     {
-        layout.add(std::make_unique<juce::AudioParameterBool>(id(p), name, false));
+        layout.add(std::make_unique<juce::AudioParameterBool>(id(p), name, parameterDefaults[p] > 0.5f));
     };
     const juce::StringArray sync {"Ms", "1/32", "1/16", "1/16d", "1/16t", "1/8", "1/8d", "1/8t", "1/4", "1/2"};
     choice(Align, "Align Mode", {"Per-Hit", "Follow", "Static"});
@@ -47,6 +47,7 @@ void addParameters(juce::AudioProcessorValueTreeState::ParameterLayout& layout)
     toggle(Guard, "Peak Guard");
     choice(Listen, "Listen", {"Bass", "Sum", "Kick", "Delta"});
     toggle(Bypass, "Bypass");
+    toggle(DuckAuto, "Auto Duck");
 }
 
 const std::array<FactoryPreset, 6> factoryPresets {{

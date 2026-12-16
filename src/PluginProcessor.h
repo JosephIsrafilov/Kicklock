@@ -75,6 +75,11 @@ public:
     bool readScopeFrame (kicklock::v2::ScopeFrame& frame) noexcept;
     int getV2LatencySamples() const noexcept;
     void syncV2HostLatency();
+    bool isLatencyChangePending() const noexcept;
+    bool isTransportPlaying() const noexcept;
+    bool isTransportStateKnown() const noexcept;
+    bool readSpectrum(kicklock::v2::SpectrumFrame&) noexcept;
+    void setSpectrumEnabled(bool) noexcept;
 
     void selectCompareSlot (int slotIndex);
     void copyActiveCompareSlotToOther();

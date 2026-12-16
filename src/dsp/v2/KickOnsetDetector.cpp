@@ -35,7 +35,8 @@ void KickOnsetDetector::setParameters(double thresholdDb, double retriggerMs) no
 
 bool KickOnsetDetector::processSample(double left, double right) noexcept
 {
-    const double level = std::abs(0.5 * (left + right));
+    // Detect physical kick energy; the phase estimator independently validates the mid reference.
+    const double level = std::max(std::abs(left), std::abs(right));
     fastLevel += (level > fastLevel ? attack : release) * (level - fastLevel);
     slowLevel += slow * (level - slowLevel);
     if (remaining > 0)

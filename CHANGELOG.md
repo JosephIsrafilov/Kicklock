@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.3.0]
+
+### Added
+- Native-rate FFT Spectrum in Pro alongside the triggered waveform, Clash Map
+  and A/B controls. Spectrum processing stays off the audio thread.
+- Simple shows the active alignment, latency, rotation and duck choices, and
+  distinguishes sidechain detection from a usable phase decision.
+- In Studio Full, an attack safeguard keeps the first 15 ms untouched when an
+  otherwise strongly supported body correction would substantially weaken them.
+
+### Fixed
+- Low-Only ducking no longer rotates the bass at unity and does not boost a
+  stationary signal around the crossover. Duck Auto works with the editor closed;
+  stored Off/Full/Low settings and normalized automation values are retained.
+- Per-Hit decisions apply to their own hits, reject weak or Side-dominant
+  references and fade back to the manual or neutral baseline. Antiphase stereo
+  kicks can trigger ducking without supplying an invented phase target.
+- In Live, the inactive path is transparent; Light changes only polarity.
+  Switching reported latency is deferred until the transport is confirmed stopped.
+- Sample Guard now explicitly describes bass-only sample-peak protection, not
+  true-peak limiting or a master-bus ceiling.
+
 ## [2.2.0]
 
 ### Added

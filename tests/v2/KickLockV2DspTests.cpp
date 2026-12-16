@@ -883,8 +883,8 @@ public:
         const auto end = firstHit.lastOnset + static_cast<int>(std::lround(fs * std::clamp(optimize, 14.0, 30.0) / 1000.0));
         const double rampSamples = static_cast<double>(std::lround(fs * Engine::liveBodyRampMs / 1000.0));
         check(firstHit.lastDecision == end - 1, "LIVE decision ends at clamped Optimize At");
-        const double cosine = std::cos(firstHit.angleRadians);
-        const double sine = std::sin(firstHit.angleRadians);
+        const double cosine = std::cos(firstHit.lastAcceptedAngle);
+        const double sine = std::sin(firstHit.lastAcceptedAngle);
         for (int n = 0; n < end; ++n)
         {
             const double k = kickFilter.process(kick[n]);
@@ -1375,7 +1375,7 @@ void testPostChain()
         ducker.process(&bass, 1, 1);
     }
     const double fullGain = bass;
-    for (int n = 0; n < 4320; ++n)
+    for (int n = 0; n <= 4320; ++n)
     {
         bass = 1;
         ducker.process(&bass, 1, 0);
@@ -1404,10 +1404,47 @@ void testPostChain()
     const auto low = lowOnly(50);
     const auto high = lowOnly(1000);
     ducker.setParameters(KickShapedDucker::DuckMode::LowOnly, 0, 140, 90);
-    bass = 0.314159f;
-    ducker.process(&bass, 1, 1);
-    check(bass == 0.314159f && ducker.getDuckGain() == 1, "ducker zero depth bypasses crossover");
-    check(low < -10 && std::abs(high) < 0.02, "LR4 ducker reduces only low band");
+    for (int n = 0; n < 240; ++n)
+    {
+        bass = 0.314159f;
+        ducker.process(&bass, 1, 1);
+    }
+    check(bass == 0.314159f && ducker.getDuckGain() == 1, "settled zero depth is bit-transparent");
+    const auto center = lowOnly(140);
+    check(low < -10 && center < 0 && std::abs(high) < 0.15, "parallel shelves duck lows without crossover boost");
+    for (const auto hz : {50., 80., 140., 350., 1000.})
+    {
+        ducker.prepare(fs, 1);
+        ducker.setParameters(KickShapedDucker::DuckMode::LowOnly, 0.01, 140, 90);
+        bool exact = true;
+        for (int n = 0; n < 12000; ++n)
+        {
+            const auto dry = static_cast<float>(0.3 * std::sin(2 * pi * hz * n / fs));
+            bass = dry;
+            ducker.process(&bass, 1, 0);
+            exact &= bass == dry;
+        }
+        check(exact, "no kick + Low-Only 1% leaves bass exactly unchanged");
+    }
+
+    // Toggle modes and automate depth on sustained DC with a warm filter. A
+    // one-sample jump > 0.01 would be an unintended switching transient.
+    ducker.prepare(fs, 1);
+    float previous = 1;
+    double maxStep = 0;
+    for (int n = 0; n < 4000; ++n)
+    {
+        if (n == 0) ducker.setParameters(KickShapedDucker::DuckMode::LowOnly, 0.9, 140, 90);
+        if (n == 800) ducker.setParameters(KickShapedDucker::DuckMode::Full, 0.9, 140, 90);
+        if (n == 1600) ducker.setParameters(KickShapedDucker::DuckMode::Off, 0.9, 140, 90);
+        if (n == 2400) ducker.setParameters(KickShapedDucker::DuckMode::LowOnly, 0, 140, 90);
+        if (n == 3200) ducker.setParameters(KickShapedDucker::DuckMode::LowOnly, 0.9, 140, 90);
+        bass = 1;
+        ducker.process(&bass, 1, 1);
+        maxStep = std::max(maxStep, std::abs(double(bass) - previous));
+        previous = bass;
+    }
+    check(maxStep < 0.01, "duck mode and depth automate without single-sample jumps");
     ducker.prepare(fs, 1);
     ducker.setParameters(KickShapedDucker::DuckMode::Full, 0.5, 140, 90);
     for (int n = 0; n < 1000; ++n)
@@ -1670,6 +1707,7 @@ void testProcessorIntegration()
     for (int mode = 0; mode < 3; ++mode)
     {
         set("v2_latency_mode", static_cast<float>(mode));
+        processor.prepareToPlay(fs, 1024); // This harness has no transport information.
         set("v2_duck_mode", 2);
         set("v2_duck_amount", 30);
         set("v2_sub_mono_enable", 1);
@@ -1741,6 +1779,79 @@ void setParameter(KickLockAudioProcessor& processor, const char* id, float value
     param->setValueNotifyingHost(param->convertTo0to1(value));
 }
 
+void testStoppedPdcAndAutoDuckCompatibility()
+{
+    class PlayHead final : public juce::AudioPlayHead
+    {
+    public:
+        juce::Optional<PositionInfo> getPosition() const override { return position; }
+        PositionInfo position;
+    } host;
+
+    KickLockAudioProcessor processor;
+    const auto duck = processor.apvts.getParameter("v2_duck_mode");
+    const auto automatic = processor.apvts.getRawParameterValue("v2_duck_auto");
+    check(duck->convertTo0to1(1.0f) == 0.5f && duck->convertTo0to1(2.0f) == 1.0f,
+          "old normalized Off/Full/Low automation is unchanged");
+    check(automatic->load() == 1.0f, "new projects default to Auto Duck");
+
+    juce::ValueTree legacy("PARAMETERS");
+    juce::ValueTree mode("PARAM");
+    mode.setProperty("id", "v2_duck_mode", nullptr);
+    mode.setProperty("value", 0.0f, nullptr);
+    legacy.appendChild(mode, nullptr);
+    juce::MemoryBlock data;
+    juce::AudioProcessor::copyXmlToBinary(*legacy.createXml(), data);
+    processor.setStateInformation(data.getData(), static_cast<int>(data.getSize()));
+    check(automatic->load() == 0.0f, "legacy projects keep Auto Duck disabled");
+    setParameter(processor, "v2_duck_auto", 1);
+    processor.getStateInformation(data);
+    setParameter(processor, "v2_duck_auto", 0);
+    processor.setStateInformation(data.getData(), static_cast<int>(data.getSize()));
+    check(automatic->load() == 1.0f, "Auto Duck survives state round trip");
+
+    processor.setPlayHead(&host);
+    processor.setRateAndBufferSizeDetails(48000, 128);
+    processor.prepareToPlay(48000, 128);
+    juce::AudioBuffer<float> block(4, 128);
+    juce::MidiBuffer midi;
+    const auto tick = [&] {
+        block.clear();
+        processor.processBlock(block, midi);
+        processor.syncV2HostLatency(); // message-thread timer step, outside callback
+    };
+    host.position.setIsPlaying(true);
+    tick();
+    setParameter(processor, "v2_latency_mode", 2);
+    tick();
+    check(processor.getLatencySamples() == 4608 && processor.getV2LatencySamples() == 4608
+              && processor.isLatencyChangePending(), "latency automation held while playing");
+    host.position.setIsPlaying(false);
+    tick();
+    check(processor.getLatencySamples() == 4608 && !processor.isTransportStateKnown(),
+          "a stopped flag without a host timeline is not a confirmed stop");
+    host.position.setTimeInSeconds(std::numeric_limits<double>::quiet_NaN());
+    tick();
+    check(processor.getLatencySamples() == 4608 && !processor.isTransportStateKnown(),
+          "null native VST3 context appears as non-finite seconds, not a confirmed stop");
+    host.position.setTimeInSeconds(0.0);
+    tick();
+    check(processor.getLatencySamples() == 0 && processor.getV2LatencySamples() == 4608,
+          "host informed while stopped before DSP uses the new delay");
+    tick();
+    check(processor.getLatencySamples() == 0 && processor.getV2LatencySamples() == 0
+              && !processor.isLatencyChangePending(), "DSP consumes announced PDC on next block");
+    processor.setPlayHead(nullptr);
+    setParameter(processor, "v2_latency_mode", 0);
+    tick();
+    check(processor.getLatencySamples() == 0 && processor.isLatencyChangePending(),
+          "unknown transport never hot switches latency");
+    processor.prepareToPlay(48000, 128);
+    check(processor.getLatencySamples() == 4608 && !processor.isLatencyChangePending(),
+          "prepare applies the queued selection even without a playhead");
+    processor.releaseResources();
+}
+
 void testChoiceAndManualCrossover()
 {
     using kicklock::v2::detail::choiceIndex;
@@ -1777,33 +1888,95 @@ void testChoiceAndManualCrossover()
 
 void testLiveNeutralUsesOnePath()
 {
-    KickLockAudioProcessor processor;
-    processor.applyFactoryPreset(5);
-    setParameter(processor, "v2_rotation_mode", 0);
-    constexpr int blockSize = 128;
-    processor.prepareToPlay(fs, blockSize);
-    EllipticHilbertIIR hilbert;
-    hilbert.prepare(fs, 1);
-    juce::AudioBuffer<float> block(4, blockSize);
-    juce::MidiBuffer midi;
-    std::array<double, blockSize> input {}, inPhase {};
-    const double* in[] {input.data()};
-    double* out[] {inPhase.data()};
-    double maxError = 0;
-    for (int offset = 0; offset < 8192; offset += blockSize)
+    for (const int rotation : {0, 1, 2})
     {
-        block.clear();
-        for (int i = 0; i < blockSize; ++i)
-            input[i] = block.getWritePointer(0)[i] = float(0.5 * std::sin(2 * pi * 80 * (offset + i) / fs));
-        std::array<double, blockSize> quadrature {};
-        double* q[] {quadrature.data()};
-        hilbert.process(in, out, q, blockSize);
-        processor.processBlock(block, midi);
-        for (int i = 0; i < blockSize; ++i)
-            maxError = std::max(maxError, std::abs(double(block.getSample(0, i)) - inPhase[i]));
+        KickLockAudioProcessor processor;
+        processor.applyFactoryPreset(5);
+        setParameter(processor, "v2_rotation_mode", rotation);
+        constexpr int blockSize = 128;
+        processor.prepareToPlay(fs, blockSize);
+        juce::AudioBuffer<float> block(4, blockSize);
+        juce::MidiBuffer midi;
+        std::array<float, blockSize> sample {};
+        bool exact = true;
+        for (int offset = 0; offset < 8192; offset += blockSize)
+        {
+            block.clear();
+            for (int i = 0; i < blockSize; ++i)
+                sample[i] = block.getWritePointer(0)[i] = float(0.4 * std::sin(2 * pi * 80 * (offset + i) / fs)
+                    + 0.1 * std::sin(2 * pi * 3000 * (offset + i) / fs));
+            processor.processBlock(block, midi);
+            for (int i = 0; i < blockSize; ++i)
+                exact &= block.getSample(0, i) == sample[i];
+        }
+        check(exact && processor.getLatencySamples() == 0, "neutral Live is exactly dry at zero PDC in every rotation mode");
     }
-    check(maxError < 1e-7, "Live Full at zero degrees is one all-pass I path, not a dry mix");
-    std::cout << "M3.5 Live Full I_path_error=" << maxError << '\n';
+}
+
+void testWideAndRapidPerHitDecay()
+{
+    constexpr auto toSamples = [](double ms) { return static_cast<int>(fs * ms / 1000); };
+    constexpr int length = toSamples(780), first = toSamples(120), second = toSamples(213),
+        third = toSamples(316), burst = toSamples(46);
+    using Latency = Engine::LatencyMode;
+    for (const auto mode : {Latency::Studio, Latency::Short, Latency::Live})
+    for (const auto rotation : {Engine::RotationMode::Full, Engine::RotationMode::Light})
+    {
+        Engine e;
+        e.prepare(fs, 1, mode);
+        Engine::Settings settings;
+        settings.rotation = rotation;
+        settings.retriggerMs = 50;
+        e.setSettings(settings);
+        const int pdc = e.getLatencySamples();
+        std::vector<float> bass(length), left(length), right(length), out(length), mid(length), peak(length);
+        for (int n = 0; n < length; ++n)
+        {
+            const auto t = n / fs;
+            bass[n] = float(0.4 * std::cos(2 * pi * 50 * t));
+            for (const auto onset : {first, second, third})
+                if (n >= onset && n < onset + burst)
+                {
+                    const auto raw = -0.45 * std::cos(2 * pi * 50 * t) * std::exp(-(n - onset) / (fs * 0.023));
+                    left[n] = static_cast<float>(raw);
+                    right[n] = onset == first ? left[n] : onset == second ? -left[n] : 0;
+                }
+        }
+        int markedWide = 0, nonFinite = 0;
+        std::size_t hitsAllocated = 0;
+        for (int n = 0; n < length; ++n)
+        {
+            const float* in[] { &bass[n] };
+            float* output[] { &out[n] };
+            {
+                AllocationGuard guard(hitsAllocated);
+                e.process(in, &left[n], &right[n], output, &mid[n], 1, &peak[n]);
+            }
+            if (n >= second && n < third && e.getTelemetry().wideKick && e.getTelemetry().alignmentRejected)
+                ++markedWide;
+            nonFinite += !std::isfinite(out[n]);
+        }
+        check(hitsAllocated == 0 && nonFinite == 0, "wide/rapid Per-Hit stays finite and allocation-free");
+        check(e.getTelemetry().detectedHits == 3 && e.getTelemetry().validHits == 2 && markedWide > 0,
+              "dual mono and hard-panned kick align; antiphase is detected but rejected");
+        double delta = 0, residual = 0, peakMax = 0, gapResidual = 0;
+        for (int n = 0; n < toSamples(45); ++n)
+        {
+            if (n >= toSamples(24))
+                delta = std::max(delta, std::abs(double(out[first + pdc + n] - bass[first + n])));
+            peakMax = std::max(peakMax, double(peak[second + pdc + n]));
+            residual = std::max(residual, std::abs(double(mid[second + pdc + n])));
+            if (n >= toSamples(40) || mode != Latency::Live)
+                gapResidual = std::max(gapResidual, std::abs(double(out[second + pdc + n] - bass[second + n])));
+        }
+        check(delta > 0.05 && peakMax > 0.1 && residual == 0, "valid hit corrects, wide hit retains peak but no audible mid");
+        check(gapResidual < (mode == Latency::Short ? 0.08 : 0.002),
+              "rapid rejected hit does not inherit stale correction");
+        bool dryTail = true;
+        for (int n = toSamples(560); n < length - pdc; ++n)
+            dryTail &= out[n + pdc] == bass[n];
+        check(dryTail && !e.getTelemetry().alignmentValid, "Per-Hit returns exactly to neutral in rolling bass gap");
+    }
 }
 
 void testManualAndStudioTransitions()
@@ -2068,8 +2241,10 @@ int main(int argc, char** argv)
     testLinkedPeakGuardRelease();
     testTripleBuffer();
     testProcessorIntegration();
+    testStoppedPdcAndAutoDuckCompatibility();
     testChoiceAndManualCrossover();
     testLiveNeutralUsesOnePath();
+    testWideAndRapidPerHitDecay();
     testManualAndStudioTransitions();
     testCleanV2Fixtures();
     testPhase2Performance();

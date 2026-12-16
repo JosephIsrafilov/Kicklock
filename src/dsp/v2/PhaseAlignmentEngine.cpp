@@ -7,6 +7,12 @@ namespace
 {
 double wrap(double radians) noexcept { return std::remainder(radians, 2 * detail::pi); }
 
+// A Side-dominant low end cannot provide one defensible phase target.
+bool noStableMid(double midEnergy, double sideEnergy) noexcept
+{
+    return sideEnergy > 1e-9 && midEnergy < 0.125 * sideEnergy;
+}
+
 double finiteOr(double value, double fallback) noexcept
 {
     return std::isfinite(value) ? value : fallback;
@@ -42,12 +48,19 @@ void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode lat
     detector.prepare(rate);
     crossfader.prepare(rate, channels, usesIir() ? liveFadeMs : 12);
     taperMix.prepare(rate);
+    liveIirMix.prepare(rate, liveFadeMs);
+    livePolarity.prepare(rate, channels, liveFadeMs);
+    perHitHold = samples(180);
+    prerollFade = samples(12);
+    attackHold = samples(15);
     estimator.prepare(rate);
     const auto transformSize = static_cast<std::size_t>(estimator.getTransformSize());
     for (auto& line : bassDelay)
         line.resize(static_cast<std::size_t>(latency + 1));
     kickDelay.resize(static_cast<std::size_t>(latency + 1));
+    kickPeakDelay.resize(kickDelay.size());
     kickLowDelay.resize(kickDelay.size());
+    sideLowDelay.resize(kickDelay.size());
     bassHistory.resize(transformSize);
     kickHistory.resize(transformSize);
     orderedBass.resize(transformSize);
@@ -62,14 +75,18 @@ void PhaseAlignmentEngine::reset() noexcept
     lastFollow = -retrigger;
     learnedAngle = 0;
     inverted = false;
-    eventCount = 0;
+    eventCount = renderCount = 0;
+    correctionExpires = lastRenderedOnset = -1;
+    protectedHit.start = -1;
+    learnedValid = false;
+    followSideEnergy = followRawCross = followRawBassEnergy = 0;
     telemetry = {};
     followSums = autoSums = {};
     for (auto& line : bassDelay)
         std::fill(line.begin(), line.end(), 0);
-    for (auto* line : {&kickDelay, &kickLowDelay, &bassHistory, &kickHistory})
+    for (auto* line : {&kickDelay, &kickPeakDelay, &kickLowDelay, &sideLowDelay, &bassHistory, &kickHistory})
         std::fill(line->begin(), line->end(), 0);
-    for (auto* filter : {&kickLow, &bassLow, &iLow, &qLow})
+    for (auto* filter : {&kickLow, &sideLow, &bassLow, &iLow, &qLow})
         filter->prepare(rate);
     detector.reset();
     if (usesIir())
@@ -88,6 +105,8 @@ void PhaseAlignmentEngine::reset() noexcept
     }
     appliedAngle = appliedHz = 0;
     crossfader.reset();
+    livePolarity.reset();
+    liveIirMix.reset(true);
     taperMix.reset(settings.rotation == RotationMode::SubTaper);
     bassAdvance = renderedAdvance = 0;
     setSettings(settings);
@@ -97,12 +116,18 @@ void PhaseAlignmentEngine::setSettings(Settings next) noexcept
 {
     if (next.align != settings.align)
     {
-        eventCount = 0;
+        eventCount = renderCount = 0;
+        correctionExpires = lastRenderedOnset = -1;
+        protectedHit.start = -1;
+        learnedValid = false;
         learnedAngle = 0;
+        telemetry.alignmentValid = telemetry.alignmentRejected = telemetry.wideKick = false;
+        telemetry.coherence = 0;
         inverted = false;
         telemetry.autoAlign = AutoAlignStatus::Idle;
         telemetry.autoAlignHits = 0;
         followSums = {};
+        followSideEnergy = followRawCross = followRawBassEnergy = 0;
         lastFollow = clock - retrigger;
     }
     settings = next;
@@ -136,6 +161,15 @@ void PhaseAlignmentEngine::applyAngle() noexcept
     if (settings.rotation == RotationMode::Light)
         angle = std::cos(angle) < 0 ? detail::pi : 0;
     telemetry.angleRadians = angle;
+    if (usesIir())
+    {
+        // Light is a literal polarity operation. Full's IIR analytic path is
+        // allowed to color phase only while a full rotation is actually in use.
+        livePolarity.setPhase(settings.rotation == RotationMode::Light ? angle : 0,
+                              DualBranchCrossfader::Mode::light);
+        liveIirMix.setBypassed(settings.rotation != RotationMode::Full ||
+                              (!learnedValid && manualRadians() == 0));
+    }
     const double referenceHz = telemetry.dominantHz * settings.taperReferenceScale;
     if (angle == appliedAngle && appliedRotation == settings.rotation && appliedHz == referenceHz)
         return;
@@ -160,6 +194,18 @@ void PhaseAlignmentEngine::detect(double left, double right) noexcept
         return;
     ++telemetry.detectedHits;
     telemetry.lastOnset = clock;
+    if (settings.align == AlignMode::PerHit)
+    {
+        telemetry.alignmentValid = telemetry.alignmentRejected = telemetry.wideKick = false;
+        if (usesIir())
+        {
+            // No lookahead: never use the last kick's angle as the next kick's attack.
+            learnedAngle = 0;
+            learnedValid = inverted = false;
+            correctionExpires = -1;
+            applyAngle();
+        }
+    }
     if (settings.align == AlignMode::Follow
         || (settings.align == AlignMode::Static && telemetry.autoAlign != AutoAlignStatus::Collecting)
         || eventCount == static_cast<int>(pending.size()))
@@ -186,7 +232,7 @@ void PhaseAlignmentEngine::detect(double left, double right) noexcept
     pending[eventCount++] = {clock, clock + end - 1, end - first, first - nominalStart, hannWidth, {}};
 }
 
-void PhaseAlignmentEngine::collect(double kick, double bassI, double bassQ) noexcept
+void PhaseAlignmentEngine::collect(double kick, double side, double rawBass, double bassI, double bassQ) noexcept
 {
     for (int index = 0; index < eventCount;)
     {
@@ -202,7 +248,18 @@ void PhaseAlignmentEngine::collect(double kick, double bassI, double bassQ) noex
                 const double w = detail::raisedCosine(
                     std::min(1.0, offset / std::max(1, samples(liveBodyRampMs))));
                 event.sums.add(kick, bassI, bassQ, w);
+                event.midEnergy += w * kick * kick;
+                event.sideEnergy += w * side * side;
+                event.rawCross += w * kick * rawBass;
+                event.rawBassEnergy += w * rawBass * rawBass;
             }
+        }
+        else if (clock >= event.end + 1 - event.width)
+        {
+            const auto n = static_cast<double>(clock - (event.end + 1 - event.width));
+            const double w = detail::raisedCosine(2 * (n + event.hannOffset) / (event.hannWidth - 1));
+            event.midEnergy += w * kick * kick;
+            event.sideEnergy += w * side * side;
         }
         if (clock != event.end)
         {
@@ -213,7 +270,14 @@ void PhaseAlignmentEngine::collect(double kick, double bassI, double bassQ) noex
         auto sums = event.sums;
         Estimate estimate;
         if (usesIir())
+        {
             estimate = estimator.evaluate(sums, inverted);
+            if (settings.rotation == RotationMode::Light && estimate.valid)
+            {
+                const auto corr = event.rawCross / std::sqrt(sums.kickEnergy * event.rawBassEnergy + 1e-12);
+                estimate.inverted = corr < -0.05 || (inverted && corr <= 0.05);
+            }
+        }
         else
         {
             const auto size = kickHistory.size();
@@ -223,20 +287,114 @@ void PhaseAlignmentEngine::collect(double kick, double bassI, double bassQ) noex
                 orderedKick[i] = kickHistory[(next + i) % size];
                 orderedBass[i] = bassHistory[(next + i) % size];
             }
+            const bool mayProtect = mode == LatencyMode::Studio && settings.align == AlignMode::PerHit
+                && settings.rotation == RotationMode::Full && manualRadians() == 0;
+            const int relativeOnset = static_cast<int>(size) - static_cast<int>(event.end + 1 - event.onset);
             estimate = estimator.lookahead(orderedKick, orderedBass, static_cast<int>(size) - event.width,
-                                           event.width, event.hannOffset, event.hannWidth, inverted, sums);
+                                           event.width, event.hannOffset, event.hannWidth, inverted, sums,
+                                           mayProtect ? relativeOnset : -1, attackHold);
             if (estimate.valid && settings.align == AlignMode::PerHit && settings.rotation == RotationMode::Light)
                 protectLightPolarity(event, estimate);
         }
         const auto onset = event.onset;
+        const bool wide = noStableMid(event.midEnergy, event.sideEnergy);
+        estimate.valid = estimate.valid && !wide;
         std::move(pending.begin() + index + 1, pending.begin() + eventCount, pending.begin() + index);
         --eventCount;
-        if (estimate.valid)
+        if (onset == telemetry.lastOnset)
+        {
+            telemetry.alignmentValid = estimate.valid &&
+                (settings.align != AlignMode::Static || telemetry.autoAlignHits == 3);
+            telemetry.alignmentRejected = !estimate.valid;
+            telemetry.wideKick = wide;
+            telemetry.coherence = estimate.valid ? estimate.coherence : 0;
+        }
+        if (settings.align == AlignMode::PerHit)
+        {
+            if (estimate.valid)
+            {
+                telemetry.lastDecidedOnset = onset;
+                telemetry.lastDecision = clock;
+                telemetry.lastAcceptedCoherence = estimate.coherence;
+                double angle = wrap(estimate.radians + manualRadians());
+                if (settings.rotation == RotationMode::Light)
+                    angle = std::cos((estimate.inverted ? detail::pi : 0) + manualRadians()) < 0 ? detail::pi : 0;
+                telemetry.lastAcceptedAngle = angle;
+                ++telemetry.validHits;
+            }
+            schedulePerHit(onset, estimate);
+        }
+        else if (estimate.valid)
         {
             telemetry.lastDecidedOnset = onset;
             accept(estimate, sums);
         }
     }
+}
+
+void PhaseAlignmentEngine::schedulePerHit(std::int64_t onset, const Estimate& estimate) noexcept
+{
+    // Lookahead's estimate belongs to its own delayed hit, not whatever bass
+    // was audible when the analysis finished. Leave room for the existing fade.
+    if (renderCount < static_cast<int>(upcoming.size()))
+        upcoming[renderCount++] = {onset, std::max(clock, onset + latency - prerollFade), estimate};
+}
+
+void PhaseAlignmentEngine::renderPerHit() noexcept
+{
+    int newest = -1;
+    for (int i = 0; i < renderCount; ++i)
+        if (upcoming[i].start <= clock && upcoming[i].onset > lastRenderedOnset
+            && (newest < 0 || upcoming[i].onset > upcoming[newest].onset))
+            newest = i;
+
+    if (newest >= 0)
+    {
+        const auto& hit = upcoming[newest];
+        lastRenderedOnset = hit.onset;
+        protectedHit.start = -1;
+        if (hit.estimate.valid && hit.estimate.protectAttack)
+        {
+            protectedHit = {hit.onset, hit.onset + latency + attackHold, hit.estimate};
+            applyPerHitEstimate(hit.onset, {});
+        }
+        else
+            applyPerHitEstimate(hit.onset, hit.estimate);
+    }
+    for (int i = 0; i < renderCount;)
+    {
+        if (upcoming[i].onset <= lastRenderedOnset || upcoming[i].start <= clock)
+            upcoming[i] = upcoming[--renderCount];
+        else
+            ++i;
+    }
+
+    if (protectedHit.start >= 0 && clock >= protectedHit.start)
+    {
+        applyPerHitEstimate(protectedHit.onset, protectedHit.estimate);
+        protectedHit.start = -1;
+    }
+
+    if (correctionExpires >= 0 && clock >= correctionExpires)
+    {
+        correctionExpires = -1;
+        learnedAngle = 0;
+        learnedValid = inverted = false;
+        telemetry.alignmentValid = false;
+        applyAngle();
+    }
+}
+
+void PhaseAlignmentEngine::applyPerHitEstimate(std::int64_t onset, const Estimate& estimate) noexcept
+{
+    learnedValid = estimate.valid;
+    learnedAngle = !learnedValid ? 0 : settings.rotation == RotationMode::Light
+        ? (estimate.inverted ? detail::pi : 0) : estimate.radians;
+    inverted = learnedValid && estimate.inverted;
+    if (learnedValid)
+        telemetry.dominantHz = estimate.dominantHz;
+    correctionExpires = learnedValid ? onset + latency + perHitHold : -1;
+    applyAngle();
 }
 
 void PhaseAlignmentEngine::protectLightPolarity(const Event& event, Estimate& estimate) const noexcept
@@ -276,6 +434,7 @@ void PhaseAlignmentEngine::accept(const Estimate& estimate, const Sums& sums) no
         eventCount = 0;
         telemetry.foundRadians = std::atan2(autoSums.s, autoSums.c);
         learnedAngle = telemetry.foundRadians;
+        learnedValid = true;
     }
     else
         learnedAngle = estimate.radians;
@@ -284,24 +443,46 @@ void PhaseAlignmentEngine::accept(const Estimate& estimate, const Sums& sums) no
     if (settings.rotation == RotationMode::Light)
         learnedAngle = inverted ? detail::pi : 0;
     applyAngle();
+    telemetry.lastAcceptedAngle = telemetry.angleRadians;
+    telemetry.lastAcceptedCoherence = estimate.coherence;
 }
 
-void PhaseAlignmentEngine::follow(double kick, double bassI, double bassQ) noexcept
+void PhaseAlignmentEngine::follow(double kick, double side, double rawBass, double bassI, double bassQ) noexcept
 {
     followSums.follow(kick, bassI, bassQ, followAlpha);
+    followSideEnergy += followAlpha * (side * side - followSideEnergy);
+    followRawCross += followAlpha * (kick * rawBass - followRawCross);
+    followRawBassEnergy += followAlpha * (rawBass * rawBass - followRawBassEnergy);
     if (clock - lastFollow < retrigger)
         return;
     const auto result = estimator.evaluate(followSums, inverted);
-    if (!result.valid || result.coherence < 0.25)
+    const bool wide = noStableMid(followSums.kickEnergy, followSideEnergy);
+    telemetry.wideKick = wide;
+    telemetry.alignmentValid = !wide && result.valid && result.coherence >= 0.25;
+    telemetry.alignmentRejected = !telemetry.alignmentValid;
+    telemetry.coherence = telemetry.alignmentValid ? result.coherence : 0;
+    if (!telemetry.alignmentValid)
+    {
+        if (wide && learnedValid)
+        {
+            learnedValid = inverted = false;
+            learnedAngle = 0;
+            applyAngle();
+        }
         return;
+    }
 
+    const auto rawCorr = followRawCross / std::sqrt(followSums.kickEnergy * followRawBassEnergy + 1e-12);
+    const auto reverse = usesIir() ? rawCorr < -0.05 || (inverted && rawCorr <= 0.05) : result.inverted;
     const double next = settings.rotation == RotationMode::Light
-        ? (result.inverted ? detail::pi : 0) : result.radians;
+        ? (reverse ? detail::pi : 0) : result.radians;
     if (std::abs(wrap(next - learnedAngle)) <= 12 * detail::pi / 180)
         return;
     const double uncorrelated = followSums.kickEnergy + followSums.bassEnergy;
     const auto energy = [&](double theta)
     {
+        if (usesIir() && settings.rotation == RotationMode::Light)
+            return followSums.kickEnergy + followRawBassEnergy + 2 * followRawCross * std::cos(theta);
         return uncorrelated + 2 * (followSums.c * std::cos(theta) + followSums.s * std::sin(theta));
     };
     if (energy(next) <= std::pow(10.0, 0.05) * std::max(energy(learnedAngle), 1e-12))
@@ -310,31 +491,31 @@ void PhaseAlignmentEngine::follow(double kick, double bassI, double bassQ) noexc
     telemetry.lastDecision = clock;
     telemetry.coherence = result.coherence;
     learnedAngle = next;
-    inverted = result.inverted;
+    learnedValid = true;
+    inverted = reverse;
     applyAngle();
 }
 
 void PhaseAlignmentEngine::process(const float* const* bass, const float* kickLeft, const float* kickRight,
-                                  float* const* output, float* alignedKick, int frames) noexcept
+                                  float* const* output, float* alignedKick, int frames, float* alignedKickPeak) noexcept
 {
     const juce::ScopedNoDenormals noDenormals;
     for (int frame = 0; frame < frames; ++frame)
     {
         const double left = kickLeft != nullptr ? kickLeft[frame] : 0;
         const double right = kickRight != nullptr ? kickRight[frame] : left;
-        processFrame(bass, left, right, output, alignedKick, frame);
+        processFrame(bass, left, right, output, alignedKick, alignedKickPeak, frame);
     }
 }
 
 void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, double right,
-                                       float* const* output, float* alignedKick, int frame) noexcept
+                                       float* const* output, float* alignedKick, float* alignedKickPeak, int frame) noexcept
 {
     const auto delaySize = kickDelay.size();
     const auto write = static_cast<std::size_t>(clock) % delaySize;
     const auto delayed = [&](int count) { return (write + delaySize - count) % delaySize; };
     const bool studio = mode == LatencyMode::Studio;
-    const bool subTaper = settings.rotation == RotationMode::SubTaper;
-    const float taper = studio ? taperMix.nextMix() : (subTaper ? 1.0f : 0.0f);
+    const float taper = taperMix.nextMix();
     const bool rotate = !studio || taper < 1;
     const bool needQuadrature = rotate || settings.align == AlignMode::Follow;
     const double firAdvance = std::min(bassAdvance, double(hilbertInputDelay));
@@ -350,7 +531,11 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
     const auto history = static_cast<std::size_t>(clock) % kickHistory.size();
     const auto kick = (left + right) * 0.5;
     const double filteredKick = kickLow.process(kick);
+    const double filteredSide = sideLow.process((left - right) * 0.5);
+    const double kickPeak = std::max(std::abs(left), std::abs(right));
     kickDelay[write] = kick;
+    kickPeakDelay[write] = kickPeak;
+    sideLowDelay[write] = filteredSide;
     kickLowDelay[write] = filteredKick;
     kickHistory[history] = filteredKick;
     float hilbertInput[2] {}, taperInput[2] {}, i[2] {}, q[2] {}, wet[2] {};
@@ -362,7 +547,8 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
         hilbertInput[ch] = readBass(ch, hilbertInputDelay - firAdvance);
         taperInput[ch] = readBass(ch, taperInputDelay - taperAdvance);
     }
-    bassHistory[history] = bassLow.process(mono / channels);
+    const auto rawLow = bassLow.process(mono / channels);
+    bassHistory[history] = rawLow;
 
     double iMono = 0, qMono = 0;
     if (usesIir())
@@ -401,9 +587,11 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
     const double filteredI = iLow.process(iMono / channels);
     const double filteredQ = qLow.process(qMono / channels);
     detect(left, right);
-    collect(filteredKick, filteredI, filteredQ);
+    collect(filteredKick, filteredSide, rawLow, filteredI, filteredQ);
+    if (settings.align == AlignMode::PerHit)
+        renderPerHit();
     if (settings.align == AlignMode::Follow)
-        follow(kickLowDelay[delayed(latency)], filteredI, filteredQ);
+        follow(kickLowDelay[delayed(latency)], sideLowDelay[delayed(latency)], rawLow, filteredI, filteredQ);
 
     if (mode == LatencyMode::Studio)
     {
@@ -431,10 +619,22 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
     float* op[2] {&rotated[0], &rotated[1]};
     if (rotate)
         crossfader.process(ip, qp, op, 1);
+    if (usesIir())
+    {
+        float direct[2] {};
+        const float* in[2] {&hilbertInput[0], &hilbertInput[1]};
+        float* out[2] {&direct[0], &direct[1]};
+        livePolarity.process(in, nullptr, out, 1);
+        const auto dryMix = liveIirMix.nextMix();
+        for (int ch = 0; ch < channels; ++ch)
+            rotated[ch] = std::lerp(rotated[ch], direct[ch], dryMix);
+    }
     for (int ch = 0; ch < channels; ++ch)
         output[ch][frame] = std::lerp(rotated[ch], wet[ch], taper);
     if (alignedKick != nullptr)
         alignedKick[frame] = static_cast<float>(kickDelay[delayed(latency)]);
+    if (alignedKickPeak != nullptr)
+        alignedKickPeak[frame] = static_cast<float>(kickPeakDelay[delayed(latency)]);
     ++clock;
 }
 }
