@@ -59,8 +59,9 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::evaluate(const Accumulato
              signedCorrelation < -0.05 || (wasInverted && signedCorrelation <= 0.05) };
 }
 
-void AnalyticPhaseEstimator::prepare(double sampleRate)
+void AnalyticPhaseEstimator::prepare(double sampleRate, int envelopeDelaySamples)
 {
+    envelopeDelay = std::max(0, envelopeDelaySamples);
     rate = std::isfinite(sampleRate) && sampleRate > 80 ? sampleRate : 48000;
     // Inputs are already 4th-order Butterworth low-passed at or below 200 Hz (<-90 dB at 3 kHz),
     // so decimating to ~6 kHz keeps exact low-end phase while shrinking FFT cost ~30x.
@@ -104,8 +105,27 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const
         || static_cast<int>(kick.size()) != historySize || static_cast<int>(bass.size()) != historySize)
         return {};
 
-    const auto weight = [hannOffset, hannWidth](int i) noexcept
+    // A fresh bass note needs the early cycles. Only compensate the
+    // envelope lag fully when the bass was already sustained at onset.
+    int delay = envelopeDelay;
+    const int probe = 4 * envelopeDelay;
+    if (probe > 0 && attackStart >= probe && attackStart <= historySize - probe)
     {
+        double before = 0, after = 0;
+        for (int n = 0; n < probe; n += decimFactor)
+        {
+            const double prev = bass[attackStart - probe + n];
+            const double next = bass[attackStart + n];
+            before += prev * prev;
+            after += next * next;
+        }
+        // Fade in compensation up to a pre-hit RMS half the post-hit RMS.
+        delay = static_cast<int>(std::lround(envelopeDelay *
+            std::min(1.0, 4 * before / std::max(after, 1e-12))));
+    }
+    const auto weight = [hannOffset, hannWidth, delay](int index) noexcept
+    {
+        const int i = std::max(0, index - delay);
         return detail::raisedCosine(2.0 * (i + hannOffset) / (hannWidth - 1));
     };
 

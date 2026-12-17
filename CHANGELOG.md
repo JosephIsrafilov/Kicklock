@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 - Studio prioritizes kick and bass fundamentals below 120 Hz in the analysis
-  path and keeps the attack in the original analysis window. The audio path stays full band.
+  path and compensates for envelope delay on sustained bass. The audio path stays full band.
 - Simple keeps the last hit visible between kicks and scales both traces together.
   Pro smooths the spectrum decay.
 

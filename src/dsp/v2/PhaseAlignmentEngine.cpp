@@ -54,9 +54,8 @@ void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode lat
     prerollFade = samples(12);
     attackHold = samples(15);
     // The Studio window can resolve the fundamental without relying on
-    // upper harmonics. Keep the window centered on the requested time so
-    // later cycles do not displace the attack on detuned bass.
-    estimator.prepare(rate);
+    // upper harmonics. Compensate the analysis filters' ~3.5 ms group delay.
+    estimator.prepare(rate, mode == LatencyMode::Studio ? samples(3.5) : 0);
     const auto transformSize = static_cast<std::size_t>(estimator.getTransformSize());
     for (auto& line : bassDelay)
         line.resize(static_cast<std::size_t>(latency + 1));
@@ -299,7 +298,7 @@ void PhaseAlignmentEngine::collect(double kick, double side, double inputMid, do
             const int relativeOnset = static_cast<int>(size) - static_cast<int>(event.end + 1 - event.onset);
             estimate = estimator.lookahead(orderedKick, orderedBass, static_cast<int>(size) - event.width,
                                            event.width, event.hannOffset, event.hannWidth, inverted, sums,
-                                           mayProtect ? relativeOnset : -1, attackHold);
+                                           relativeOnset, mayProtect ? attackHold : 0);
             if (estimate.valid && settings.align == AlignMode::PerHit && settings.rotation == RotationMode::Light)
                 protectLightPolarity(event, estimate);
         }
