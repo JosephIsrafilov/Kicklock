@@ -54,8 +54,9 @@ void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode lat
     prerollFade = samples(12);
     attackHold = samples(15);
     // The Studio window can resolve the fundamental without relying on
-    // upper harmonics. Compensate the analysis filters' ~3.5 ms group delay.
-    estimator.prepare(rate, mode == LatencyMode::Studio ? samples(3.5) : 0);
+    // upper harmonics. Keep the window centered on the requested time so
+    // later cycles do not displace the attack on detuned bass.
+    estimator.prepare(rate);
     const auto transformSize = static_cast<std::size_t>(estimator.getTransformSize());
     for (auto& line : bassDelay)
         line.resize(static_cast<std::size_t>(latency + 1));

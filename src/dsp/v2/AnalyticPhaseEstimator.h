@@ -37,7 +37,7 @@ public:
         bool protectAttack = false;
     };
 
-    void prepare(double rate, int envelopeDelaySamples = 0);
+    void prepare(double rate);
     // Full-rate history window size (kFftSize * decimFactor).
     int getTransformSize() const noexcept { return historySize; }
     // Chronological, already low-passed (at most 200 Hz) full-rate samples.
@@ -54,7 +54,6 @@ private:
     std::array<int, kFftSize> reversed {};
     double rate = 48000;
     double effectiveRate = 6000;
-    int envelopeDelay = 0;
     int decimFactor = 8;
     int historySize = 4096;
 };

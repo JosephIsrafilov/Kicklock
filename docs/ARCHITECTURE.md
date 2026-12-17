@@ -31,7 +31,7 @@ Sidechain (Optional Kick)    ──► [KickOnsetDetector] ──► [AnalyticPh
 
 - **Phase estimation:** `AnalyticPhaseEstimator` runs a fixed 512-point decimated FFT
   (`decimFactor = max(1, floor(rate / 6000))`) over low-passed input. Studio uses a 120 Hz
-  cutoff with 3.5 ms envelope delay compensation in the Hann weighting.
+  cutoff with the Hann window centered at the requested optimization time.
   Short and Live use 200 Hz. These filters only affect the analysis path.
 - **Rotation modes:** `FULL` rotates the full band, `SUB-TAPER` uses a rate-limited
   linear-phase FIR (`max(4096, 4 * latency)` FFT basis, ~4 ms target rate limiting)

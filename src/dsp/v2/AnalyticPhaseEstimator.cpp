@@ -59,9 +59,8 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::evaluate(const Accumulato
              signedCorrelation < -0.05 || (wasInverted && signedCorrelation <= 0.05) };
 }
 
-void AnalyticPhaseEstimator::prepare(double sampleRate, int envelopeDelaySamples)
+void AnalyticPhaseEstimator::prepare(double sampleRate)
 {
-    envelopeDelay = std::max(0, envelopeDelaySamples);
     rate = std::isfinite(sampleRate) && sampleRate > 80 ? sampleRate : 48000;
     // Inputs are already 4th-order Butterworth low-passed at or below 200 Hz (<-90 dB at 3 kHz),
     // so decimating to ~6 kHz keeps exact low-end phase while shrinking FFT cost ~30x.
@@ -105,11 +104,8 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const
         || static_cast<int>(kick.size()) != historySize || static_cast<int>(bass.size()) != historySize)
         return {};
 
-    // Place the Hann peak on the delayed envelope without moving the
-    // decision deadline or requesting audio from beyond the window.
-    const auto weight = [hannOffset, hannWidth, delay = envelopeDelay](int index) noexcept
+    const auto weight = [hannOffset, hannWidth](int i) noexcept
     {
-        const int i = std::max(0, index - delay);
         return detail::raisedCosine(2.0 * (i + hannOffset) / (hannWidth - 1));
     };
 
