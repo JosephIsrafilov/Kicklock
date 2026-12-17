@@ -625,6 +625,8 @@ bool KickLockAudioProcessorEditor::updateTelemetry(double time)
     surface->updateUtilities();
     surface->updateStatus();
     kicklock::v2::ScopeFrame frame {};
+    // A rolling update can overtake the final capture between two timer ticks.
+    if (processor.readCompletedScope(frame)) displayScopeFrame(frame);
     if (processor.readScopeFrame(frame)) displayScopeFrame(frame);
     return true;
 }

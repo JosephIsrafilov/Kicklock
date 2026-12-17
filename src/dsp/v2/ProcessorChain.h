@@ -6,6 +6,7 @@
 #include "SubMonoProcessor.h"
 #include "PeakMonitorAndGuard.h"
 #include "ScopeFrame.h"
+#include "HitReadout.h"
 #include "TripleBuffer.h"
 #include <mutex>
 
@@ -40,6 +41,7 @@ public:
     int latency() const noexcept { return activeLatency.load(std::memory_order_relaxed); }
     void syncHostLatency();
     void triggerAutoAlignOnce() noexcept { autoAlign.store(true, std::memory_order_release); }
+    bool readCompleted(ScopeFrame& frame) noexcept { return completed.read(frame); }
     bool readScope(ScopeFrame& frame) noexcept { return scope.read(frame); }
     bool readSpectrum(SpectrumFrame& frame) noexcept { return spectrum.read(frame); }
     void setSpectrumEnabled(bool enable) noexcept { spectrumRequested.store(enable, std::memory_order_relaxed); }
@@ -90,7 +92,9 @@ private:
     std::atomic<bool> autoAlign {false};
     std::array<ScopeSample, kScopeSamples> scopeRing {};
     ScopeFrame capture {};
-    TripleBuffer<ScopeFrame> scope;
+    TripleBuffer<ScopeFrame> scope, completed;
+    HitReadout readout;
+    bool busConnected = false;
     TripleBuffer<SpectrumFrame> spectrum;
     SpectrumFrame spectrumCapture {};
     std::atomic<bool> spectrumRequested {false};

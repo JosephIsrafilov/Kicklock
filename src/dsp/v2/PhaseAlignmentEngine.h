@@ -81,7 +81,7 @@ private:
         int hannOffset = 0;
         int hannWidth = 0;
         AnalyticPhaseEstimator::Accumulator sums;
-        double midEnergy = 0, sideEnergy = 0, rawCross = 0, rawBassEnergy = 0;
+        double midEnergy = 0, sideEnergy = 0, rawCross = 0, rawBassEnergy = 0, inputEnergy = 0;
     };
     using LowPass = AnalyticPhaseEstimator::LowPass;
     using Sums = AnalyticPhaseEstimator::Accumulator;
@@ -90,7 +90,7 @@ private:
     int samples(double ms) const noexcept;
     void applyAngle() noexcept;
     void detect(double left, double right) noexcept;
-    void collect(double kick, double side, double rawBass, double bassI, double bassQ) noexcept;
+    void collect(double kick, double side, double inputMid, double rawBass, double bassI, double bassQ) noexcept;
     void schedulePerHit(std::int64_t onset, const Estimate& estimate) noexcept;
     void renderPerHit() noexcept;
     void applyPerHitEstimate(std::int64_t onset, const Estimate&) noexcept;

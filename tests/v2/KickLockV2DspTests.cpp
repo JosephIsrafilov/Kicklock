@@ -1913,6 +1913,39 @@ void testLiveNeutralUsesOnePath()
     }
 }
 
+void testSilentBassAfterRelease()
+{
+    for (int rate : {44100, 48000, 96000})
+    for (auto mode : {Engine::LatencyMode::Studio, Engine::LatencyMode::Short, Engine::LatencyMode::Live})
+    {
+        Engine engine;
+        engine.prepare(rate, 1, mode);
+        Engine::Settings settings;
+        settings.thresholdDb = -24;
+        settings.retriggerMs = 120;
+        settings.bpm = 100;
+        engine.setSettings(settings);
+        const int period = rate * 3 / 5;
+        std::vector<float> bass(period), kick(period), output(period), reference(period);
+        for (int beat = 0; beat < 8; ++beat)
+        {
+            for (int i = 0; i < period; ++i)
+            {
+                const double t = double(i) / rate;
+                const double wave = std::cos(2 * pi * 60 * t);
+                bass[i] = beat == 4 ? 0.f : float(-0.35 * wave);
+                kick[i] = t < 0.16 ? float(0.8 * wave * std::exp(-18 * t)) : 0.f;
+            }
+            const float* in[] { bass.data() };
+            float* out[] { output.data() };
+            engine.process(in, kick.data(), kick.data(), out, reference.data(), period);
+            const auto& stats = engine.getTelemetry();
+            check(stats.detectedHits == beat + 1 && stats.validHits == beat + (beat < 4 ? 1 : 0),
+                  "A ringing analysis filter cannot substitute for a missing bass note");
+        }
+    }
+}
+
 void testWideAndRapidPerHitDecay()
 {
     constexpr auto toSamples = [](double ms) { return static_cast<int>(fs * ms / 1000); };
@@ -2244,6 +2277,7 @@ int main(int argc, char** argv)
     testStoppedPdcAndAutoDuckCompatibility();
     testChoiceAndManualCrossover();
     testLiveNeutralUsesOnePath();
+    testSilentBassAfterRelease();
     testWideAndRapidPerHitDecay();
     testManualAndStudioTransitions();
     testCleanV2Fixtures();

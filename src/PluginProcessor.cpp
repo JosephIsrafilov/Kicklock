@@ -284,6 +284,11 @@ bool KickLockAudioProcessor::isTransportStateKnown() const noexcept
 }
 bool KickLockAudioProcessor::readSpectrum(kicklock::v2::SpectrumFrame& frame) noexcept { return v2Chain->readSpectrum(frame); }
 void KickLockAudioProcessor::setSpectrumEnabled(bool enabled) noexcept { v2Chain->setSpectrumEnabled(enabled); }
+bool KickLockAudioProcessor::readCompletedScope (kicklock::v2::ScopeFrame& frame) noexcept
+{
+    return v2Chain->readCompleted (frame);
+}
+
 bool KickLockAudioProcessor::readScopeFrame (kicklock::v2::ScopeFrame& frame) noexcept
 {
     return v2Chain->readScope (frame);

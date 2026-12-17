@@ -106,7 +106,9 @@ void ScopeView::updateSpectrum()
 {
     if (!spectrumActive || !processor.readSpectrum(spectrumFrame) || spectrumFrame.sampleRate <= 0.0)
         return;
+    const bool resetSpectrum = spectrumRate != spectrumFrame.sampleRate;
     spectrumRate = spectrumFrame.sampleRate;
+    const float decay = float(48.0 * fftSize / spectrumRate);
     const std::array inputs {&spectrumFrame.kick, &spectrumFrame.bassPre, &spectrumFrame.bassPost};
     for (size_t signal = 0; signal < inputs.size(); ++signal)
     {
@@ -115,7 +117,11 @@ void ScopeView::updateSpectrum()
         spectrumWindow.multiplyWithWindowingTable(fftWork.data(), fftSize);
         fft.performFrequencyOnlyForwardTransform(fftWork.data(), true);
         for (size_t bin = 0; bin <= fftSize / 2; ++bin)
-            spectrumDb[signal][bin] = juce::Decibels::gainToDecibels(fftWork[bin] * (4.0f / float(fftSize)), -96.0f);
+        {
+            const float level = juce::Decibels::gainToDecibels(fftWork[bin] * (4.0f / float(fftSize)), -96.0f);
+            auto& displayed = spectrumDb[signal][bin];
+            displayed = resetSpectrum ? level : std::max(level, displayed - decay);
+        }
     }
     repaint();
 }
@@ -204,7 +210,9 @@ void ScopeView::setFrame(const kicklock::v2::ScopeFrame& next)
 {
     if (next.frameSeq > latest.frameSeq)
     {
-        const bool statusChanged = next.sidechainPresent != latest.sidechainPresent
+        const bool statusChanged = next.hasLastHit != latest.hasLastHit
+            || next.lastHitValid != latest.lastHitValid || next.lastHitDelta != latest.lastHitDelta
+            || next.sidechainPresent != latest.sidechainPresent
             || next.alignmentValid != latest.alignmentValid || next.alignMode != latest.alignMode
             || next.bypassed != latest.bypassed || next.triggerSeq != latest.triggerSeq
             || next.alignmentRejected != latest.alignmentRejected || next.sidechainDetected != latest.sidechainDetected
@@ -219,7 +227,9 @@ void ScopeView::setFrame(const kicklock::v2::ScopeFrame& next)
     checkReactiveParameters();
     // Hold the last onset-aligned capture between hits unless the user is
     // actively turning a tone/phase control (then show live rolling updates).
-    if (frame.triggerLocked && !next.triggerLocked && next.sidechainPresent && !allowRollingUntilNextHit)
+    if (frame.triggerLocked && !allowRollingUntilNextHit && (next.sidechainPresent || next.hasLastHit)
+        && (!next.triggerLocked || (frame.validSamples == kicklock::v2::kScopeSamples
+            && next.validSamples < kicklock::v2::kScopeSamples && next.alignMode == 0)))
         return;
     if (next.triggerLocked && next.triggerSeq != lockedTriggerSeq)
     {
@@ -315,7 +325,15 @@ void ScopeView::rebuildWaveCache(juce::Rectangle<int> plotPx, float pixelScale)
     const auto localPlot = juce::Rectangle<float>(0, 0, float(plotPx.getWidth()), float(plotPx.getHeight()));
     const float centre = localPlot.getCentreY();
     const bool useZoom = !compactMode && zoom.getToggleState();
-    const float extent = useZoom ? 2.f : 1.f;
+    float extent = useZoom ? 2.f : 1.f;
+    if (compactMode && frame.triggerLocked && frame.validSamples == n)
+    {
+        // One shared scale preserves the level ratio and leaves headroom.
+        float peak = 0;
+        for (int i = 0; i < n; ++i)
+            peak = std::max({peak, std::abs(frame.kick[i]), std::abs(frame.bassPost[i])});
+        extent = std::max(0.125f, peak * 1.12f);
+    }
     const auto y = [&](float sample) { return centre - localPlot.getHeight() * 0.5f * sample / extent; };
     const auto x = [&](int i) { return localPlot.getWidth() * float(i) / float(n - 1); };
     const float duration = frame.windowMs > 0 ? frame.windowMs : 115.f;
@@ -326,7 +344,7 @@ void ScopeView::rebuildWaveCache(juce::Rectangle<int> plotPx, float pixelScale)
 
     for (int tick = 0; tick < 5; ++tick)
     {
-        const auto screenY = y(extent * (1.f - 0.5f * static_cast<float>(tick)));
+        const auto screenY = localPlot.getHeight() * 0.25f * static_cast<float>(tick);
         g.setColour(p.border.interpolatedWith(p.muted, tick == 2 ? 0.48f : 0.05f));
         g.drawHorizontalLine(juce::roundToInt(screenY), localPlot.getX(), localPlot.getRight());
     }
@@ -360,7 +378,7 @@ void ScopeView::rebuildWaveCache(juce::Rectangle<int> plotPx, float pixelScale)
         }
         g.setColour(p.add.withAlpha(0.22f));
         g.fillPath(constructive);
-        if (!destructive.isEmpty())
+        if (!compactMode && !destructive.isEmpty())
         {
             // Tiled fill avoids expensive Path clip-region tessellation on every frame.
             g.setTiledImageFill(hatchTile, 0, 0, 1.0f);
@@ -427,6 +445,8 @@ ScopeView::PhaseStatus ScopeView::phaseStatus() const
         return PhaseStatus::Bypassed;
     if (const auto* bus = processor.getBus(true, 1); bus == nullptr || !bus->isEnabled())
         return PhaseStatus::NoSidechain;
+    if (latest.hasLastHit) return latest.lastHitValid ? PhaseStatus::Aligned
+        : latest.lastHitWide ? PhaseStatus::WideKickDetected : PhaseStatus::Rejected;
     if (!latest.sidechainPresent) return PhaseStatus::Waiting;
     if (latest.alignMode == 2) return PhaseStatus::Manual;
     if (latest.alignmentValid) return PhaseStatus::Aligned;
@@ -493,9 +513,10 @@ void ScopeView::paint(juce::Graphics& g)
         legend(16, p.kick, "KICK", 44, 29);
         legend(74, p.bass, "BASS", 44, 29);
         legend(132, p.add, "ADDING", 50, 29);
+        if (frame.triggerLocked && count == n) text(g, "AUTO SCALE", {201, 29, 87, 16}, p.muted, 10.f);
     }
 
-    for (int ms = -10; ms <= 100; ms += (compactMode ? 20 : 10))
+    for (int ms = compactMode ? 0 : -10; ms <= 100; ms += (compactMode ? 20 : 10))
     {
         const float tx = timeX(float(ms));
         if (tx < plot.getX() || tx > plot.getRight()) continue;
@@ -532,7 +553,7 @@ void ScopeView::paint(juce::Graphics& g)
         {
             const float halfWindow = mode == 0 ? 32.f : 16.f;
             leftMs = std::max(0.f, ms - halfWindow);
-            rightMs = ms + halfWindow;
+            rightMs = std::min(mode == 0 ? 80.f : 32.f, ms + halfWindow);
         }
         const float left = std::clamp(timeX(leftMs), plot.getX(), plot.getRight());
         const float right = std::clamp(timeX(rightMs), left, plot.getRight());
@@ -581,9 +602,14 @@ void ScopeView::paint(juce::Graphics& g)
             case PhaseStatus::Manual: pillText = "MANUAL PHASE"; break;
             case PhaseStatus::Aligned:
                 pillColour = p.good;
-                pillText = juce::String::fromUTF8("ALIGNED  ·  ") + juce::String(juce::roundToInt(latest.coherence * 100.f)) + "%";
-                if (std::isfinite(latest.peakDeltaDb) && latest.peakDeltaDb > -40.f)
-                    pillText += juce::String::fromUTF8("   Δ ") + juce::String(latest.peakDeltaDb >= 0 ? "+" : "") + juce::String(latest.peakDeltaDb, 1) + " dB";
+                {
+                    const float quality = latest.hasLastHit ? latest.lastHitCoherence : latest.coherence;
+                    const float delta = latest.hasLastHit ? latest.lastHitDelta : latest.peakDeltaDb;
+                    pillText = juce::String::fromUTF8(latest.hasLastHit ? "LAST HIT  ·  " : "ALIGNED  ·  ")
+                        + juce::String(juce::roundToInt(quality * 100.f)) + "%";
+                    if (std::isfinite(delta) && delta > -40.f)
+                        pillText += juce::String::fromUTF8("   Δ ") + juce::String(delta >= 0 ? "+" : "") + juce::String(delta, 1) + " dB";
+                }
                 break;
             case PhaseStatus::Rejected: pillText = "LOW CONFIDENCE"; pillColour = p.duck; break;
             case PhaseStatus::KickDetected: pillText = "KICK DETECTED"; pillColour = p.duck; break;

@@ -10,6 +10,7 @@ void KickOnsetDetector::prepare(double sampleRate) noexcept
     attack = -std::expm1(-1 / (rate * 0.0005));
     release = -std::expm1(-1 / (rate * 0.005));
     slow = -std::expm1(-1 / (rate * 0.025));
+    lastRetriggerMs = -1; // The cached hold is in samples.
     setParameters(-30, 100);
     reset();
 }

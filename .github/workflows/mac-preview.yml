@@ -1,0 +1,36 @@
+name: KickLock Mac preview
+on:
+  push:
+    branches: [preview/kicklock-mac-stable]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DKICKLOCK_ENABLE_PLUGINVAL=OFF
+      - run: cmake --build build --parallel 4 --target KickLock_VST3 KickLock_AU
+      - run: |
+          set -euo pipefail
+          mkdir KickLock-Mac
+          for bundle in build/KickLock_artefacts/Release/{VST3/KickLock.vst3,AU/KickLock.component}; do
+            lipo -verify_arch arm64 x86_64 "$bundle/Contents/MacOS/KickLock"
+            codesign --force --sign - "$bundle"
+            codesign --verify --strict "$bundle"
+            ditto "$bundle" "KickLock-Mac/$(basename "$bundle")"
+          done
+          ditto -c -k --sequesterRsrc --keepParent KickLock-Mac KickLock-Mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KickLock-Mac
+          path: KickLock-Mac.zip
+      - run: cmake --build build --parallel 4
+      - run: ctest --test-dir build --output-on-failure
+      - run: |
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          ditto KickLock-Mac/KickLock.component "$HOME/Library/Audio/Plug-Ins/Components/KickLock.component"
+          killall AudioComponentRegistrar || true
+          sleep 3
+          auval -v aufx Klck Oskl

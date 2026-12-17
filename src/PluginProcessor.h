@@ -72,6 +72,7 @@ public:
 
     void applyFactoryPreset (int index);
     void triggerAutoAlignOnce() noexcept;
+    bool readCompletedScope (kicklock::v2::ScopeFrame&) noexcept;
     bool readScopeFrame (kicklock::v2::ScopeFrame& frame) noexcept;
     int getV2LatencySamples() const noexcept;
     void syncV2HostLatency();

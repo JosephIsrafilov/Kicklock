@@ -232,7 +232,7 @@ void PhaseAlignmentEngine::detect(double left, double right) noexcept
     pending[eventCount++] = {clock, clock + end - 1, end - first, first - nominalStart, hannWidth, {}};
 }
 
-void PhaseAlignmentEngine::collect(double kick, double side, double rawBass, double bassI, double bassQ) noexcept
+void PhaseAlignmentEngine::collect(double kick, double side, double inputMid, double rawBass, double bassI, double bassQ) noexcept
 {
     for (int index = 0; index < eventCount;)
     {
@@ -252,6 +252,7 @@ void PhaseAlignmentEngine::collect(double kick, double side, double rawBass, dou
                 event.sideEnergy += w * side * side;
                 event.rawCross += w * kick * rawBass;
                 event.rawBassEnergy += w * rawBass * rawBass;
+                event.inputEnergy += w * inputMid * inputMid;
             }
         }
         else if (clock >= event.end + 1 - event.width)
@@ -272,6 +273,9 @@ void PhaseAlignmentEngine::collect(double kick, double side, double rawBass, dou
         if (usesIir())
         {
             estimate = estimator.evaluate(sums, inverted);
+            // Live I/Q and the low-pass may ring after the input stops.
+            // Require actual bass in the same window at the estimator's -55 dB floor.
+            estimate.valid = estimate.valid && event.inputEnergy >= sums.weight * 3.162277660168379e-6;
             if (settings.rotation == RotationMode::Light && estimate.valid)
             {
                 const auto corr = event.rawCross / std::sqrt(sums.kickEnergy * event.rawBassEnergy + 1e-12);
@@ -587,7 +591,7 @@ void PhaseAlignmentEngine::processFrame(const float* const* bass, double left, d
     const double filteredI = iLow.process(iMono / channels);
     const double filteredQ = qLow.process(qMono / channels);
     detect(left, right);
-    collect(filteredKick, filteredSide, rawLow, filteredI, filteredQ);
+    collect(filteredKick, filteredSide, mono / channels, rawLow, filteredI, filteredQ);
     if (settings.align == AlignMode::PerHit)
         renderPerHit();
     if (settings.align == AlignMode::Follow)

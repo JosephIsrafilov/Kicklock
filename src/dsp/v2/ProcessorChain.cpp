@@ -95,7 +95,8 @@ void ProcessorChain::prepare(double sampleRate, int count)
     write = manualWrite = hold = seenHits = scopeWrite = captureWrite = scopeTicks = ticksSincePublish = 0;
     publishCountdown = kScopeSamples / 7;
     onsetDelay = pendingOnsetDelay = -1;
-    triggerSeq = 0;
+    hitSequence = triggerSeq = 0;
+    readout = {};
     capture = {};
     capture.validSamples = kScopeSamples;
     reportedDecision = -1;
@@ -203,7 +204,10 @@ void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual, Tran
             for (auto& line : *bank)
                 std::fill(line.begin(), line.end(), 0);
         onsetDelay = pendingOnsetDelay = -1;
-        seenHits = 0;
+        hold = detectedHold = seenHits = 0;
+        readout = {};
+        scopeRing = {};
+        spectrumWrite = 0;
         reportedDecision = -1;
         clashOnsets.fill(-1);
         capturing = false;
@@ -305,6 +309,7 @@ ProcessorChain::Frame ProcessorChain::process(const float* bass, float kickLeft,
         hold = static_cast<int>(rate * 0.25);
     else if (hold > 0)
         --hold;
+    busConnected = sidechain;
     result.present = sidechain && hold > 0;
 
     const int delay = latency();
@@ -528,6 +533,9 @@ void ProcessorChain::publishScope(bool present, bool triggerLocked) noexcept
     capture.rotationMode = choiceIndex(controls[Rotation], 2);
     capture.triggerSeq = triggerSeq;
     capture.frameSeq = ++sequence;
+    readout.update(capture, double(ticksSincePublish) * 0.115 / kScopeSamples, tempo, busConnected);
+    if (triggerLocked && capture.validSamples == kScopeSamples)
+        completed.publish(capture);
     scope.publish(capture);
     peak.decayWindow(static_cast<double>(ticksSincePublish) * 0.115 / kScopeSamples);
     ticksSincePublish = 0;
