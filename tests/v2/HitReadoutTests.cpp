@@ -36,6 +36,35 @@ int main()
     {
         KickOnsetDetector detector;
         detector.prepare(rate);
+        // A decaying sine represents one long kick, not one hit per cycle.
+        for (double hz : {40., 45., 50., 55., 60.})
+        {
+            detector.reset();
+            detector.setParameters(-24, 120);
+            int triggers = 0;
+            for (int n = 0; n < rate * 3 / 5; ++n)
+            {
+                const double t = double(n) / rate;
+                const double k = 0.6 * std::exp(-3.2*t) * std::sin(6.283185307179586*hz*t);
+                triggers += detector.processSample(k, k);
+            }
+            assert(triggers == 1);
+        }
+        for (int spacing : {40, 80, 150})
+        {
+            detector.reset();
+            detector.setParameters(-24, 0.75 * spacing);
+            int triggers = 0;
+            for (int n = 0; n < 6 * (rate * spacing / 1000); ++n)
+            {
+                const double t = double(n % (rate * spacing / 1000)) / rate;
+                const double k = 0.75 * std::exp(-t / 0.09)
+                    * std::sin(6.283185307179586 * (50*t + 0.65*(1-std::exp(-t/0.004))));
+                triggers += detector.processSample(k, k);
+            }
+            assert(triggers == 6);
+        }
+        detector.reset();
         detector.setParameters(-24, 120);
         int count = 0;
         for (int beat = 0; beat < 8; ++beat)

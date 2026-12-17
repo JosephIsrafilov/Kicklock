@@ -3,9 +3,9 @@
 
 namespace kicklock::v2
 {
-void AnalyticPhaseEstimator::LowPass::prepare(double rate) noexcept
+void AnalyticPhaseEstimator::LowPass::prepare(double rate, double cutoffHz) noexcept
 {
-    const double w = 2 * detail::pi * std::min(200.0, rate * 0.45) / rate;
+    const double w = 2 * detail::pi * std::min(cutoffHz, rate * 0.45) / rate;
     const double cosine = std::cos(w);
     constexpr std::array qualities {0.541196100146197, 1.306562964876377};
     for (std::size_t i = 0; i < sections.size(); ++i)
@@ -59,10 +59,11 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::evaluate(const Accumulato
              signedCorrelation < -0.05 || (wasInverted && signedCorrelation <= 0.05) };
 }
 
-void AnalyticPhaseEstimator::prepare(double sampleRate)
+void AnalyticPhaseEstimator::prepare(double sampleRate, int envelopeDelaySamples)
 {
+    envelopeDelay = std::max(0, envelopeDelaySamples);
     rate = std::isfinite(sampleRate) && sampleRate > 80 ? sampleRate : 48000;
-    // Inputs are already 4th-order Butterworth low-passed at 200 Hz (<-90 dB at 3 kHz),
+    // Inputs are already 4th-order Butterworth low-passed at or below 200 Hz (<-90 dB at 3 kHz),
     // so decimating to ~6 kHz keeps exact low-end phase while shrinking FFT cost ~30x.
     decimFactor = std::max(1, static_cast<int>(std::floor(rate / 6000.0)));
     effectiveRate = rate / decimFactor;
@@ -104,8 +105,11 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const
         || static_cast<int>(kick.size()) != historySize || static_cast<int>(bass.size()) != historySize)
         return {};
 
-    const auto weight = [hannOffset, hannWidth](int i) noexcept
+    // Place the Hann peak on the delayed envelope without moving the
+    // decision deadline or requesting audio from beyond the window.
+    const auto weight = [hannOffset, hannWidth, delay = envelopeDelay](int index) noexcept
     {
+        const int i = std::max(0, index - delay);
         return detail::raisedCosine(2.0 * (i + hannOffset) / (hannWidth - 1));
     };
 
@@ -137,11 +141,11 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const
         return result;
 
     if (attackStart >= 0 && attackCount > decimFactor
-        && attackStart + attackCount <= historySize && result.coherence >= 0.8)
+        && attackStart + attackCount <= historySize)
     {
         // Compare the normal optimized angle with leaving the attack untouched.
         // Use the same analytic reconstruction, but a separate 15 ms probe.
-        // Switch only for a material attack loss and a strongly supported body target.
+        // A less coherent body is a weaker reason to sacrifice the transient.
         double dry = 0, wet = 0;
         const auto c = std::cos(result.radians), s = std::sin(result.radians);
         for (int d = 0; d < kFftSize; ++d)
@@ -156,7 +160,10 @@ AnalyticPhaseEstimator::Result AnalyticPhaseEstimator::lookahead(std::span<const
         }
         const double bodyDry = sums.kickEnergy + sums.bassEnergy + 2 * sums.c;
         const double bodyWet = sums.kickEnergy + sums.bassEnergy + 2 * (c * sums.c + s * sums.s);
-        result.protectAttack = dry > 1e-6 && wet < 0.63 * dry && bodyWet > 1.25 * std::max(bodyDry, 1e-9);
+        const bool strongBody = result.coherence >= 0.8 && wet < 0.63 * dry
+            && bodyWet > 1.25 * std::max(bodyDry, 1e-9);
+        const bool weakBody = result.coherence < 0.5 && wet < 0.79 * dry && bodyWet > bodyDry;
+        result.protectAttack = dry > 1e-6 && (strongBody || weakBody);
     }
 
     work.fill(Complex {});

@@ -14,7 +14,7 @@ public:
 
     struct LowPass
     {
-        void prepare(double rate) noexcept;
+        void prepare(double rate, double cutoffHz = 200.0) noexcept;
         double process(double input) noexcept;
     private:
         struct Biquad
@@ -37,10 +37,10 @@ public:
         bool protectAttack = false;
     };
 
-    void prepare(double rate);
+    void prepare(double rate, int envelopeDelaySamples = 0);
     // Full-rate history window size (kFftSize * decimFactor).
     int getTransformSize() const noexcept { return historySize; }
-    // Chronological, already low-passed (200 Hz) full-rate samples.
+    // Chronological, already low-passed (at most 200 Hz) full-rate samples.
     Result lookahead(std::span<const double> kick, std::span<const double> bass,
                      int first, int count, int hannOffset, int hannWidth,
                      bool wasInverted, Accumulator& sums, int attackStart = -1, int attackCount = 0) noexcept;
@@ -54,6 +54,7 @@ private:
     std::array<int, kFftSize> reversed {};
     double rate = 48000;
     double effectiveRate = 6000;
+    int envelopeDelay = 0;
     int decimFactor = 8;
     int historySize = 4096;
 };

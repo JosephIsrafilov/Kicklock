@@ -30,8 +30,9 @@ Sidechain (Optional Kick)    ──► [KickOnsetDetector] ──► [AnalyticPh
 ```
 
 - **Phase estimation:** `AnalyticPhaseEstimator` runs a fixed 512-point decimated FFT
-  (`decimFactor = max(1, floor(rate / 6000))`) over the 200 Hz low-passed input to keep
-  startup and CPU flat across sample rates.
+  (`decimFactor = max(1, floor(rate / 6000))`) over low-passed input. Studio uses a 120 Hz
+  cutoff with 3.5 ms envelope delay compensation in the Hann weighting.
+  Short and Live use 200 Hz. These filters only affect the analysis path.
 - **Rotation modes:** `FULL` rotates the full band, `SUB-TAPER` uses a rate-limited
   linear-phase FIR (`max(4096, 4 * latency)` FFT basis, ~4 ms target rate limiting)
   concentrated below `v2_sub_taper_freq`, and `LIGHT` toggles polarity.
@@ -40,13 +41,17 @@ Sidechain (Optional Kick)    ──► [KickOnsetDetector] ──► [AnalyticPh
   a short fade; zero PDC is not instantaneous acquisition. In Per-Hit,
   lookahead estimates are scheduled against their own delayed hits; a rejected
   hit restores the manual/neutral baseline, and the correction expires 180 ms
-  after the rendered onset. In Studio Full with no manual offset, if the same
-  estimate would lower the early kick+bass sum by over 2 dB but improve the
-  analyzed body, the first 15 ms are protected and rotation fades in after
-  the attack. The original signal is the neutral Live path;
+  after the rendered onset. In Studio Full with no manual offset, the attack check compares
+  the predicted sum over the first 15 ms with the dry sum. For coherence
+  below 0.5, an attack loss over 1 dB with positive body gain defers the
+  rotation. For coherence at least 0.8 the corresponding thresholds are
+  2 dB loss and approximately 1 dB body gain. The original signal is the neutral Live path;
   Live Light acts on its polarity, without the elliptic IIR phase coloration.
 - **Onset detection:** `KickOnsetDetector` tracks fast/slow envelopes with cached
-  threshold and retrigger coefficients (`fast >= thr && (fast > 1.35 * slow || slow < 0.5 * thr)`).
+  threshold and retrigger coefficients. The slow reference follows the fast
+  envelope to avoid triggering on each cycle of a sustained kick. Below
+  80 ms retrigger, changes in sample-to-sample slope confirm new strokes
+  while the reference is above half the threshold.
   Detection and ducking use the stereo channel peak; phase and summed monitoring
   use Mid. A Side-dominant low-end reference is rejected instead of guessing a
   channel. A hard-panned kick still has usable Mid.

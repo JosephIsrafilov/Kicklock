@@ -9,10 +9,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [2.3.1]
 
 ### Changed
+- Studio prioritizes kick and bass fundamentals below 120 Hz in the analysis
+  path and compensates for the envelope delay. The audio path stays full band.
 - Simple keeps the last hit visible between kicks and scales both traces together.
   Pro smooths the spectrum decay.
 
 ### Fixed
+- Stop repeated phase decisions on individual cycles of long kick tails.
+  Use transient strength to distinguish closely spaced hits at short retrigger times.
 - Preserve scope triggers during fast rolls and keep completed captures available
   between editor updates.
 - Reject residual filter energy in Live when the input bass has stopped.

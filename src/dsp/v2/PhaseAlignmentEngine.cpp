@@ -53,7 +53,9 @@ void PhaseAlignmentEngine::prepare(double sampleRate, int count, LatencyMode lat
     perHitHold = samples(180);
     prerollFade = samples(12);
     attackHold = samples(15);
-    estimator.prepare(rate);
+    // The Studio window can resolve the fundamental without relying on
+    // upper harmonics. Compensate the analysis filters' ~3.5 ms group delay.
+    estimator.prepare(rate, mode == LatencyMode::Studio ? samples(3.5) : 0);
     const auto transformSize = static_cast<std::size_t>(estimator.getTransformSize());
     for (auto& line : bassDelay)
         line.resize(static_cast<std::size_t>(latency + 1));
@@ -87,7 +89,7 @@ void PhaseAlignmentEngine::reset() noexcept
     for (auto* line : {&kickDelay, &kickPeakDelay, &kickLowDelay, &sideLowDelay, &bassHistory, &kickHistory})
         std::fill(line->begin(), line->end(), 0);
     for (auto* filter : {&kickLow, &sideLow, &bassLow, &iLow, &qLow})
-        filter->prepare(rate);
+        filter->prepare(rate, mode == LatencyMode::Studio ? 120.0 : 200.0);
     detector.reset();
     if (usesIir())
         hilbertIir.reset();
