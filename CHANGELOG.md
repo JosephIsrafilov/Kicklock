@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.3.1]
+
+### Changed
+- Simple keeps the last hit visible between kicks and scales both traces together.
+  Pro smooths the spectrum decay.
+
+### Fixed
+- Preserve scope triggers during fast rolls and keep completed captures available
+  between editor updates.
+- Reject residual filter energy in Live when the input bass has stopped.
+- Recalculate retrigger and duck release times when the host changes sample rate.
+- Restore discrete parameters without briefly switching bypass or listen mode.
+- Prevent invalid input samples from contaminating later audio blocks.
+
 ## [2.3.0]
 
 ### Added

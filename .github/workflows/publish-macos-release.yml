@@ -1,4 +1,4 @@
-name: Publish KickLock v2.3.0 Release
+name: Publish KickLock v2.3.1 Release
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
       tag:
         description: Existing final Git tag to build and publish
         required: true
-        default: v2.3.0
+        default: v2.3.1
         type: string
 
 permissions:
@@ -34,7 +34,7 @@ jobs:
           APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          test "$TAG" = "v2.3.0"
+          test "$TAG" = "v2.3.1"
           missing=()
           for name in \
             WINDOWS_CERTIFICATE_PFX \
@@ -75,7 +75,7 @@ jobs:
       - name: Verify exact clean tagged source
         shell: pwsh
         run: |
-          if ($env:TAG -ne 'v2.3.0') { throw "This workflow only publishes v2.3.0." }
+          if ($env:TAG -ne 'v2.3.1') { throw "This workflow only publishes v2.3.1." }
           $tagRef = "$($env:TAG)^{commit}"
           $head = (git rev-parse HEAD).Trim()
           $tagCommit = (git rev-parse $tagRef).Trim()
@@ -97,7 +97,7 @@ jobs:
           ctest --test-dir build-release -C Release --output-on-failure --no-tests=error
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Verify Windows VST3 bundle and 2.3.0 host metadata
+      - name: Verify Windows VST3 bundle and 2.3.1 host metadata
         shell: pwsh
         run: |
           $bundle = 'build-release/KickLock_artefacts/Release/VST3/KickLock.vst3'
@@ -145,7 +145,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-release-assets
-          path: KickLock-v2.3.0-windows-x64-vst3.zip
+          path: KickLock-v2.3.1-windows-x64-vst3.zip
           if-no-files-found: error
 
       - name: Upload internal unsigned Windows bundle
@@ -175,7 +175,7 @@ jobs:
       - name: Verify exact clean tagged source
         run: |
           set -euo pipefail
-          test "$TAG" = "v2.3.0"
+          test "$TAG" = "v2.3.1"
           test "$(git rev-parse HEAD)" = "$(git rev-parse "$TAG^{commit}")"
           test -z "$(git status --porcelain)"
           git diff-tree --check "$(git rev-parse HEAD)"
@@ -231,7 +231,7 @@ jobs:
           mkdir -p "$payload"
           ditto "$vst3" "$payload/KickLock.vst3"
           ditto "$au" "$payload/KickLock.component"
-          notary_zip="$RUNNER_TEMP/KickLock-v2.3.0-notary.zip"
+          notary_zip="$RUNNER_TEMP/KickLock-v2.3.1-notary.zip"
           ditto -c -k --sequesterRsrc --keepParent "$payload" "$notary_zip"
           api_key="$RUNNER_TEMP/kicklock-api-key.p8"
           printf '%s' "$APPLE_API_PRIVATE_KEY" > "$api_key"
@@ -255,7 +255,11 @@ jobs:
           rm -rf "$HOME/Library/Audio/Plug-Ins/Components/KickLock.component"
           ditto "$au" "$HOME/Library/Audio/Plug-Ins/Components/KickLock.component"
           killall -9 AudioComponentRegistrar || true
-          sleep 2
+          for i in {1..12}; do
+            auval -a > "$RUNNER_TEMP/au-list.txt" 2>&1 || true
+            if grep -i KickLock "$RUNNER_TEMP/au-list.txt"; then break; fi
+            sleep 2
+          done
           auval -v aufx Klck Oskl
 
       - name: Package signed macOS VST3 and AU
@@ -272,10 +276,10 @@ jobs:
           cp README.md CHANGELOG.md "$au_stage/"
           ditto -c -k --sequesterRsrc --keepParent \
             "$vst_stage" \
-            "KickLock-v2.3.0-macos-universal-vst3.zip"
+            "KickLock-v2.3.1-macos-universal-vst3.zip"
           ditto -c -k --sequesterRsrc --keepParent \
             "$au_stage" \
-            "KickLock-v2.3.0-macos-universal-au.zip"
+            "KickLock-v2.3.1-macos-universal-au.zip"
 
       - name: Upload signed macOS release assets
         if: needs.preflight.outputs.signing_ready == 'true'
@@ -283,8 +287,8 @@ jobs:
         with:
           name: macos-release-assets
           path: |
-            KickLock-v2.3.0-macos-universal-vst3.zip
-            KickLock-v2.3.0-macos-universal-au.zip
+            KickLock-v2.3.1-macos-universal-vst3.zip
+            KickLock-v2.3.1-macos-universal-au.zip
           if-no-files-found: error
 
       - name: Upload internal unsigned macOS bundles
@@ -313,7 +317,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          test "$TAG" = "v2.3.0"
+          test "$TAG" = "v2.3.1"
           test "$(git rev-parse HEAD)" = "$(git rev-parse "$TAG^{commit}")"
           test -z "$(git status --porcelain)"
           git diff-tree --check HEAD
@@ -327,11 +331,11 @@ jobs:
           cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DKICKLOCK_ENABLE_PLUGINVAL=ON
           cmake --build build-release --config Release --parallel 4
           xvfb-run -a ctest --test-dir build-release -C Release --output-on-failure --no-tests=error
-          bash scripts/package-linux-vst3.sh build-release KickLock-v2.3.0-linux-x64-vst3.zip
+          bash scripts/package-linux-vst3.sh build-release KickLock-v2.3.1-linux-x64-vst3.zip
       - uses: actions/upload-artifact@v4
         with:
           name: linux-release-assets
-          path: KickLock-v2.3.0-linux-x64-vst3.zip
+          path: KickLock-v2.3.1-linux-x64-vst3.zip
           if-no-files-found: error
 
   publish:
@@ -351,7 +355,7 @@ jobs:
       - name: Verify exact clean tagged source
         run: |
           set -euo pipefail
-          test "$TAG" = "v2.3.0"
+          test "$TAG" = "v2.3.1"
           test "$(git rev-parse HEAD)" = "$(git rev-parse "$TAG^{commit}")"
           test -z "$(git status --porcelain)"
 
@@ -360,12 +364,12 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Extract only the 2.3.0 changelog section
+      - name: Extract only the 2.3.1 changelog section
         run: |
           set -euo pipefail
           awk '
-            /^## \[2\.3\.0\]/ { in_section=1 }
-            in_section && /^## \[/ && !/^## \[2\.3\.0\]/ { exit }
+            /^## \[2\.3\.1\]/ { in_section=1 }
+            in_section && /^## \[/ && !/^## \[2\.3\.1\]/ { exit }
             in_section { print }
           ' CHANGELOG.md > release-notes.md
           test -s release-notes.md
@@ -375,10 +379,10 @@ jobs:
         run: |
           set -euo pipefail
           assets=(
-            release-assets/KickLock-v2.3.0-windows-x64-vst3.zip
-            release-assets/KickLock-v2.3.0-macos-universal-vst3.zip
-            release-assets/KickLock-v2.3.0-macos-universal-au.zip
-            release-assets/KickLock-v2.3.0-linux-x64-vst3.zip
+            release-assets/KickLock-v2.3.1-windows-x64-vst3.zip
+            release-assets/KickLock-v2.3.1-macos-universal-vst3.zip
+            release-assets/KickLock-v2.3.1-macos-universal-au.zip
+            release-assets/KickLock-v2.3.1-linux-x64-vst3.zip
           )
           for asset in "${assets[@]}"; do test -s "$asset"; done
           gh release create "$TAG" "${assets[@]}" --verify-tag \

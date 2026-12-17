@@ -1,4 +1,4 @@
-# KickLock 2.3
+# KickLock 2.3.1
 
 KickLock aligns the phase of a bass track to a sidechained kick. Place it on
 bass, send the kick to the plugin sidechain, and watch the trigger-locked scope
@@ -21,6 +21,14 @@ control the exact same engine and parameters without changing audio.
   controls, **A/B + Copy**, **Undo/Redo**, **Ghost / Sum / Neg vZoom / Freeze**
   scope toggles, **Spectrum**, **Clash Map**, peak telemetry, **Auto Align Once**, and dimming
   for controls inactive in the current mode.
+
+**Last Hit** shows the most recent Per-Hit decision for about one beat.
+The correction still releases between hits. The two traces in Simple share
+one vertical scale, so their relative levels stay visible. **Low Confidence**
+means the current hit did not supply a reliable phase estimate.
+
+Start with Studio, Per Hit and Full when mixing. Live runs without lookahead,
+so it cannot correct the start of a hit after measuring its body.
 
 ## Engine Modes
 
@@ -61,7 +69,7 @@ ctest --test-dir build-local -C Release --output-on-failure
 ```
 
 The build produces VST3 and Standalone artifacts (plus AU on macOS) under
-`build-local/KickLock_artefacts/Release/`. CTest runs all seven product suites
+`build-local/KickLock_artefacts/Release/`. CTest runs all eight product suites
 plus `pluginval` at strictness 10 against the VST3 bundle. Use
 `-DPLUGINVAL_EXECUTABLE=/path/to/pluginval` for a local binary, or
-`-DKICKLOCK_ENABLE_PLUGINVAL=OFF` for an offline run of the seven product suites.
+`-DKICKLOCK_ENABLE_PLUGINVAL=OFF` to run the eight product suites without downloading pluginval.

@@ -1,7 +1,7 @@
-# KickLock 2.3.0 Architecture
+# KickLock 2.3.1 Architecture
 
 KickLock aligns the phase of a bass track against a sidechained kick in real time.
-Version 2.3.0 is a pure KickLock 2 codebase with no v0.4.0 compatibility layer,
+Version 2.3.1 is a pure KickLock 2 codebase with no v0.4.0 compatibility layer,
 legacy analysis threads, or legacy parameter groups.
 
 ## Signal Flow
@@ -94,7 +94,10 @@ off; the three existing normalized Duck Mode automation values are unchanged.
 - **Audio thread:** Lock-free, allocation-free processing inside `ProcessorChain`.
   Publishes `ScopeFrame` snapshots through a `TripleBuffer<ScopeFrame>` roughly every
   16.4 ms (~61 Hz), including progressive capture slices and monotonic `triggerSeq`
-  counters for LED flashes and onset lock. A separate opt-in native-rate
+  counters for LED flashes and onset lock. A fixed queue preserves triggers
+  through lookahead. A second triple buffer retains the last finished or
+  interrupted capture when the UI misses an update. HitReadout holds display
+  history independently of the audio correction. A separate opt-in native-rate
   4096-sample triple buffer supplies the Pro Spectrum without FFT on the
   audio thread or analysis of the aliased waveform samples.
 - **Background worker:** Single `juce::Thread` owned by `ProcessorChain` solely to
