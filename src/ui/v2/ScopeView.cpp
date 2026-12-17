@@ -229,7 +229,7 @@ void ScopeView::setFrame(const kicklock::v2::ScopeFrame& next)
     // actively turning a tone/phase control (then show live rolling updates).
     if (frame.triggerLocked && !allowRollingUntilNextHit && (next.sidechainPresent || next.hasLastHit)
         && (!next.triggerLocked || (frame.validSamples == kicklock::v2::kScopeSamples
-            && next.validSamples < kicklock::v2::kScopeSamples && next.alignMode == 0)))
+            && next.validSamples < kicklock::v2::kScopeSamples && !next.interrupted && next.alignMode == 0)))
         return;
     if (next.triggerLocked && next.triggerSeq != lockedTriggerSeq)
     {

@@ -94,7 +94,7 @@ void ProcessorChain::prepare(double sampleRate, int count)
     autoAlign.store(false, std::memory_order_relaxed);
     write = manualWrite = hold = seenHits = scopeWrite = captureWrite = scopeTicks = ticksSincePublish = 0;
     publishCountdown = kScopeSamples / 7;
-    onsetDelay = pendingOnsetDelay = -1;
+    triggers = {};
     hitSequence = triggerSeq = 0;
     readout = {};
     capture = {};
@@ -203,7 +203,7 @@ void ProcessorChain::beginBlock(double bpm, bool hostBypass, Manual manual, Tran
         for (auto* bank : {&manualLines, &advanceLines})
             for (auto& line : *bank)
                 std::fill(line.begin(), line.end(), 0);
-        onsetDelay = pendingOnsetDelay = -1;
+        triggers = {};
         hold = detectedHold = seenHits = 0;
         readout = {};
         scopeRing = {};
@@ -397,7 +397,8 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
 {
     static constexpr int kPublishTicks = kScopeSamples / 7; // ~16.4 ms (~61 Hz)
     const auto& telemetry = engines[mode].getTelemetry();
-    if (telemetry.detectedHits != seenHits)
+    const bool detected = telemetry.detectedHits != seenHits;
+    if (detected)
     {
         seenHits = telemetry.detectedHits;
         detectedHold = static_cast<int>(rate * 0.25);
@@ -405,10 +406,6 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
         const auto slot = hitSequence % capture.clashMap.size();
         clashOnsets[slot] = telemetry.lastOnset;
         capture.clashMap[slot] = {0, 0, -120, false, ++hitSequence};
-        if (onsetDelay < 0)
-            onsetDelay = latency();
-        else
-            pendingOnsetDelay = latency();
     }
     if (detectedHold > 0)
         --detectedHold;
@@ -429,11 +426,17 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
         auto& newest = capture.clashMap[(hitSequence - 1) % capture.clashMap.size()];
         newest.sumPeakDb = std::max(newest.sumPeakDb, peak.sumPeakDb());
     }
-    if (onsetDelay == 0)
+    if (triggers.tick(detected, latency()))
     {
+        if (capturing && captureWrite > kScopePreTriggerSamples)
+        {
+            // A fast roll can interrupt every window before 115 ms.
+            capture.validSamples = captureWrite;
+            capture.interrupted = true;
+            publishScope(present, true);
+            capture.interrupted = false;
+        }
         capturing = true;
-        onsetDelay = pendingOnsetDelay;
-        pendingOnsetDelay = -1;
         constexpr int pre = kScopePreTriggerSamples;
         captureWrite = 0;
         for (int n = 0; n < pre; ++n)
@@ -449,14 +452,6 @@ void ProcessorChain::storeScope(ScopeSample frame, bool present) noexcept
         // Surface the newly aligned transient quickly (~8 ms) instead of waiting a full window.
         publishCountdown = std::max(1, kPublishTicks / 2);
     }
-    else
-    {
-        if (onsetDelay > 0)
-            --onsetDelay;
-        if (pendingOnsetDelay > 0)
-            --pendingOnsetDelay;
-    }
-
     scopeClock += kScopeSamples;
     const double interval = rate * 0.115;
     if (scopeClock < interval)
@@ -534,7 +529,7 @@ void ProcessorChain::publishScope(bool present, bool triggerLocked) noexcept
     capture.triggerSeq = triggerSeq;
     capture.frameSeq = ++sequence;
     readout.update(capture, double(ticksSincePublish) * 0.115 / kScopeSamples, tempo, busConnected);
-    if (triggerLocked && capture.validSamples == kScopeSamples)
+    if (triggerLocked && (capture.validSamples == kScopeSamples || capture.interrupted))
         completed.publish(capture);
     scope.publish(capture);
     peak.decayWindow(static_cast<double>(ticksSincePublish) * 0.115 / kScopeSamples);

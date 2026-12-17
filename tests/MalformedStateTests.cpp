@@ -105,6 +105,36 @@ public:
         juce::MemoryBlock baseline;
         processor.getStateInformation (baseline);
 
+        struct BypassProbe final : juce::AudioProcessorParameter::Listener
+        {
+            bool spurious = false;
+            void parameterValueChanged (int, float v) override { spurious |= v > 0.5f; }
+            void parameterGestureChanged (int, bool) override {}
+        } probe;
+        auto* bypass = processor.getBypassParameter();
+        bypass->addListener (&probe);
+        processor.setStateInformation (baseline.getData(), int (baseline.getSize()));
+        bypass->removeListener (&probe);
+        expect (! probe.spurious, "Restoring an active plugin never sends bypass-on");
+
+        juce::AudioBuffer<float> damaged (4, 128);
+        juce::MidiBuffer midi;
+        for (int block = 0; block < 64; ++block)
+        {
+            damaged.clear();
+            if (block == 0)
+            {
+                damaged.setSample (0, 5, std::numeric_limits<float>::quiet_NaN());
+                damaged.setSample (3, 9, std::numeric_limits<float>::infinity());
+            }
+            processor.processBlock (damaged, midi);
+            bool safe = true;
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < 128; ++i)
+                    safe &= std::isfinite (damaged.getSample (ch, i));
+            expect (safe, "Invalid input cannot contaminate the delayed output");
+        }
+
         const auto expectSafeAndRecover = [&] (const juce::MemoryBlock& payload, bool expectUnchanged, const juce::String& label)
         {
             processor.setStateInformation (payload.getData(), (int) payload.getSize());

@@ -9,6 +9,7 @@ void KickShapedDucker::prepare(double sampleRate, int channels)
     juce::ignoreUnused(channels);
     lowpass = {};
     frequency = 0;
+    release = 0; // Coefficients depend on sample rate, even at unchanged release time.
     amount.reset(rate, 0.005);
     amount.setCurrentAndTargetValue(0);
     gain = 1;

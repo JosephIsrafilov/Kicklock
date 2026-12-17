@@ -227,9 +227,11 @@ void KickLockAudioProcessor::processV2Block (juce::AudioBuffer<float>& buffer, b
 
     for (int n = 0; n < frames; ++n)
     {
-        const float bass[] { left[n], right != nullptr ? right[n] : 0.0f };
-        const auto result = v2Chain->process (bass, connected ? kickLeft[n] : 0.0f,
-                                             connected ? kickRight[n] : 0.0f, connected);
+        // Keep invalid samples from poisoning recursive filters across blocks.
+        const auto clean = [] (float x) noexcept { return std::isfinite (x) ? x : 0.0f; };
+        const float bass[] { clean (left[n]), right != nullptr ? clean (right[n]) : 0.0f };
+        const auto result = v2Chain->process (bass, connected ? clean (kickLeft[n]) : 0.0f,
+                                             connected ? clean (kickRight[n]) : 0.0f, connected);
         left[n] = result.bass[0];
         if (right != nullptr)
             right[n] = result.bass[1];
@@ -535,7 +537,7 @@ void KickLockAudioProcessor::setStateInformation (const void* data, int sizeInBy
     {
         double parsedVersion = 0.0;
         if (! isValidFiniteString (restoredState.getProperty ("stateVersion"), parsedVersion)
-            || static_cast<int> (std::lround (parsedVersion)) != kStateVersion)
+            || parsedVersion != double (kStateVersion))
             return;
     }
 
@@ -604,14 +606,13 @@ void KickLockAudioProcessor::setStateInformation (const void* data, int sizeInBy
 
     apvts.replaceState (cleanState);
 
-    // Toggle discrete parameters once so VST3 host parameter caches observe restored state.
+    // Refresh host caches without emitting a false bypass, listen or mode change.
     for (const auto* id : kDiscreteParameterIds)
     {
         if (auto* parameter = apvts.getParameter (id))
         {
             const float value = parameter->convertFrom0to1 (parameter->getValue());
             const float normalised = parameter->convertTo0to1 (value);
-            parameter->setValueNotifyingHost (normalised >= 0.5f ? 0.0f : 1.0f);
             parameter->setValueNotifyingHost (normalised);
         }
     }

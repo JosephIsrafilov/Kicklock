@@ -1,4 +1,5 @@
 #include "dsp/v2/HitReadout.h"
+#include "dsp/v2/ScopeTriggerQueue.h"
 #include "dsp/v2/TripleBuffer.h"
 #include "dsp/v2/AnalyticPhaseEstimator.h"
 #include "dsp/v2/KickOnsetDetector.h"
@@ -11,6 +12,15 @@ using namespace kicklock::v2;
 
 int main()
 {
+    for (int delay : {0, 1536, 4608})
+    {
+        ScopeTriggerQueue triggers;
+        for (int i = 0; i < 100000; ++i)
+        {
+            const bool due = i >= delay && (i-delay) % 960 == 0;
+            assert(triggers.tick(i % 960 == 0, delay) == due);
+        }
+    }
     KickOnsetDetector changedRate;
     changedRate.prepare(44100);
     changedRate.prepare(96000);

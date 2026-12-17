@@ -27,10 +27,16 @@ jobs:
           name: KickLock-Mac
           path: KickLock-Mac.zip
       - run: cmake --build build --parallel 4
-      - run: ctest --test-dir build --output-on-failure
-      - run: |
+      - run: ctest --test-dir build --output-on-failure --no-tests=error
+      - if: always()
+        run: |
           mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
           ditto KickLock-Mac/KickLock.component "$HOME/Library/Audio/Plug-Ins/Components/KickLock.component"
           killall AudioComponentRegistrar || true
           sleep 3
           auval -v aufx Klck Oskl
+      - name: Validate VST3 with pluginval
+        if: always()
+        run: |
+          cmake -S . -B build -DKICKLOCK_ENABLE_PLUGINVAL=ON
+          ctest --test-dir build -R '^pluginval_vst3$' --output-on-failure --no-tests=error

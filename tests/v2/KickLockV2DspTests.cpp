@@ -1913,6 +1913,27 @@ void testLiveNeutralUsesOnePath()
     }
 }
 
+void testDuckerRateChange()
+{
+    using Ducker = kicklock::v2::KickShapedDucker;
+    Ducker reused, fresh;
+    reused.prepare(44100, 1);
+    for (auto* d : {&reused, &fresh})
+    {
+        d->prepare(96000, 1);
+        d->setParameters(Ducker::DuckMode::Full, 0.75, 140, 90);
+    }
+    bool identical = true;
+    for (int n = 0; n < 12000; ++n)
+    {
+        float a = 1, b = 1;
+        reused.process(&a, 1, n < 2000 ? 1.f : 0.f);
+        fresh.process(&b, 1, n < 2000 ? 1.f : 0.f);
+        identical &= a == b;
+    }
+    check(identical, "Duck release follows the new sample rate after prepare");
+}
+
 void testSilentBassAfterRelease()
 {
     for (int rate : {44100, 48000, 96000})
@@ -2277,6 +2298,7 @@ int main(int argc, char** argv)
     testStoppedPdcAndAutoDuckCompatibility();
     testChoiceAndManualCrossover();
     testLiveNeutralUsesOnePath();
+    testDuckerRateChange();
     testSilentBassAfterRelease();
     testWideAndRapidPerHitDecay();
     testManualAndStudioTransitions();

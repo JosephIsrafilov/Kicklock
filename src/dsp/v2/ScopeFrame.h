@@ -25,6 +25,7 @@ struct ScopeFrame
     int validSamples = kScopeSamples;
     std::uint32_t triggerSeq = 0;
     std::uint64_t frameSeq;
+    bool interrupted = false;
     bool hasLastHit = false, lastHitValid = false, lastHitWide = false;
     float lastHitCoherence = 0, lastHitAngle = 0, lastHitDelta = 0;
 };
