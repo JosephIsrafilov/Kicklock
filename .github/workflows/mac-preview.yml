@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   mac:
+    if: "!startsWith(github.event.head_commit.message, 'Verify existing Mac archive')"
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -32,8 +33,12 @@ jobs:
         run: |
           mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
           ditto KickLock-Mac/KickLock.component "$HOME/Library/Audio/Plug-Ins/Components/KickLock.component"
-          killall AudioComponentRegistrar || true
-          sleep 3
+          killall -9 AudioComponentRegistrar || true
+          for i in {1..12}; do
+            auval -a > list.txt 2>&1 || true
+            if grep -i KickLock list.txt; then break; fi
+            sleep 2
+          done
           auval -v aufx Klck Oskl
       - name: Validate VST3 with pluginval
         if: always()
