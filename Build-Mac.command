@@ -18,7 +18,7 @@ cmake -S . -B "$work/build" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$work/build" --parallel 4 --target KickLock_VST3 KickLock_AU HitReadoutTests KickLockV2DspTests
 ctest --test-dir "$work/build" -R '^(HitReadoutTests|KickLockV2DspTests)$' --output-on-failure --no-tests=error
 for bundle in "$work/build/KickLock_artefacts/Release"/{VST3/KickLock.vst3,AU/KickLock.component}; do
-  lipo -verify_arch arm64 x86_64 "$bundle/Contents/MacOS/KickLock"
+  lipo "$bundle/Contents/MacOS/KickLock" -verify_arch arm64 x86_64
   codesign --force --sign - "$bundle"
   codesign --verify --strict "$bundle"
   ditto "$bundle" "$stage/$(basename "$bundle")"

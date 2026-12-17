@@ -16,7 +16,7 @@ jobs:
           set -euo pipefail
           mkdir KickLock-Mac
           for bundle in build/KickLock_artefacts/Release/{VST3/KickLock.vst3,AU/KickLock.component}; do
-            lipo -verify_arch arm64 x86_64 "$bundle/Contents/MacOS/KickLock"
+            lipo "$bundle/Contents/MacOS/KickLock" -verify_arch arm64 x86_64
             codesign --force --sign - "$bundle"
             codesign --verify --strict "$bundle"
             ditto "$bundle" "KickLock-Mac/$(basename "$bundle")"
